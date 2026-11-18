@@ -4,6 +4,7 @@ import com.kiemjob.backend.dto.auth.*;
 import com.kiemjob.backend.security.JwtService;
 import com.kiemjob.backend.service.AuthService;
 import com.kiemjob.backend.service.AuthService.LoginResult;
+import com.kiemjob.backend.service.GoogleAuthService;
 
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -22,15 +23,18 @@ import java.time.Duration;
 public class AuthController {
 
     private final AuthService authService;
+    private final GoogleAuthService googleAuthService;
     private final JwtService jwtService;
     private final boolean cookieSecure;
 
     public AuthController(
             AuthService authService,
+            GoogleAuthService googleAuthService,
             JwtService jwtService,
             @Value("${app.cookie.secure:false}") boolean cookieSecure
     ) {
         this.authService = authService;
+        this.googleAuthService = googleAuthService;
         this.jwtService = jwtService;
         this.cookieSecure = cookieSecure;
     }
@@ -114,6 +118,19 @@ public class AuthController {
             HttpServletResponse response
     ) {
         LoginResult result = authService.login(request);
+
+        setAuthCookie(response, result.token());
+
+        return result.account();
+    }
+
+    // ── Đăng nhập nhanh bằng Google và cấp JWT cookie ───────
+    @PostMapping("/google")
+    public AccountResponse loginWithGoogle(
+            @RequestBody GoogleLoginRequest request,
+            HttpServletResponse response
+    ) {
+        LoginResult result = googleAuthService.loginWithGoogle(request);
 
         setAuthCookie(response, result.token());
 

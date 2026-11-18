@@ -3,6 +3,7 @@ package com.kiemjob.backend.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.kiemjob.backend.ai.util.AiTextSanitizer;
 import com.kiemjob.backend.dto.ai.AiLabelResult;
 import com.kiemjob.backend.dto.ai.AiModerationResponse;
 import com.kiemjob.backend.dto.moderation.JobModerationResponse;
@@ -102,7 +103,7 @@ public class JobModerationService {
         for (JobDetail detail : details) {
             description.append("[").append(detail.getTitle()).append("]\n");
             if (detail.getContent() != null) {
-                description.append(detail.getContent());
+                description.append(AiTextSanitizer.stripHtmlPreservingBreaks(detail.getContent()));
             }
             description.append("\n\n");
         }

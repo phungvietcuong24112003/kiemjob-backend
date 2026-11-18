@@ -28,6 +28,7 @@ public class SavedJobService {
     private final SavedJobRepository savedJobRepository;
     private final CandidateRepository candidateRepository;
     private final JobPostRepository jobPostRepository;
+    private final CandidateInteractionService candidateInteractionService;
 
     public SavedJobResponse saveJob(
             Long accountId,
@@ -50,8 +51,14 @@ public class SavedJobService {
         savedJob.setJobPost(jobPost);
 
         try {
-            return SavedJobResponse.fromEntity(
+            SavedJobResponse response = SavedJobResponse.fromEntity(
                 savedJobRepository.saveAndFlush(savedJob));
+            try {
+                candidateInteractionService.recordSave(candidate.getId(), jobPost.getId());
+            } catch (Exception ex) {
+                // Không để lỗi ghi nhận tương tác ảnh hưởng đến thao tác lưu tin chính
+            }
+            return response;
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                 HttpStatus.CONFLICT, "Tin tuyển dụng này đã được lưu");

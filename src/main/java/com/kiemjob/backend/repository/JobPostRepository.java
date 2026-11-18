@@ -7,13 +7,16 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import jakarta.persistence.LockModeType;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpecificationExecutor<JobPost> {
 
@@ -47,11 +50,34 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
         return search(status, companyId, categoryId, null);
     }
 
+    @Query(value = """
+        SELECT DISTINCT title FROM job_posts
+        WHERE status = 'open' AND LOWER(title) LIKE LOWER(CONCAT('%', :query, '%'))
+        LIMIT :limit
+        """, nativeQuery = true)
+    List<String> findDistinctTitlesMatching(@Param("query") String query, @Param("limit") int limit);
+
+    @EntityGraph(attributePaths = {"company", "category", "postedBy"})
     @Query("""
         SELECT j FROM JobPost j
         WHERE j.status = 'open'
+          AND j.company.status = 'approved'
+          AND (j.applicationDeadline IS NULL OR j.applicationDeadline >= CURRENT_DATE)
+        ORDER BY CASE WHEN j.isFeatured = true AND (j.featuredUntil IS NULL OR j.featuredUntil > CURRENT_TIMESTAMP) THEN 1 ELSE 0 END DESC,
+                 j.postedAt DESC NULLS LAST, j.id DESC
+        """)
+    List<JobPost> findOpenJobsForRecommendation(Pageable pageable);
+
+
+
+    @Query("""
+        SELECT j FROM JobPost j
+        WHERE j.status = 'open'
+          AND j.moderationStatus = 'APPROVED'
           AND j.isFeatured = true
           AND (j.featuredUntil IS NULL OR j.featuredUntil > CURRENT_TIMESTAMP)
+          AND (j.applicationDeadline IS NULL OR j.applicationDeadline >= CURRENT_DATE)
+          AND (j.postingType = 'FREE' OR (j.postingType = 'PAID' AND j.paidUntil >= CURRENT_TIMESTAMP))
           AND (:categoryId IS NULL OR j.category.id = :categoryId)
         ORDER BY j.featuredUntil DESC NULLS LAST, j.postedAt DESC NULLS LAST, j.id DESC
         """)
@@ -126,4 +152,46 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
     @Modifying(clearAutomatically = true)
     @Query("UPDATE JobPost j SET j.featuredReminderSent = true WHERE j.id IN :ids")
     int markFeaturedRemindersSent(@Param("ids") List<Long> ids);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT j FROM JobPost j WHERE j.id = :id")
+    Optional<JobPost> findByIdWithLock(@Param("id") Long id);
+
+    @Query("SELECT j.company.id FROM JobPost j WHERE j.id = :id")
+    Optional<Long> findCompanyIdByJobId(@Param("id") Long id);
+
+    @Query("""
+        SELECT COUNT(j) FROM JobPost j
+        WHERE j.company.id = :companyId
+          AND j.postingType = 'FREE'
+          AND (
+              (j.status = 'draft' AND j.moderationStatus = 'PENDING_REVIEW')
+              OR
+              (j.status = 'open' AND j.moderationStatus = 'APPROVED')
+          )
+        """)
+    long countActiveFreeJobsByCompanyId(@Param("companyId") Long companyId);
+
+    @Query("""
+        SELECT COUNT(j) FROM JobPost j
+        WHERE j.company.id = :companyId
+          AND j.id != :jobId
+          AND j.postingType = 'FREE'
+          AND (
+              (j.status = 'draft' AND j.moderationStatus = 'PENDING_REVIEW')
+              OR
+              (j.status = 'open' AND j.moderationStatus = 'APPROVED')
+          )
+        """)
+    long countOtherActiveFreeJobs(@Param("companyId") Long companyId, @Param("jobId") Long jobId);
+
+    @Query("""
+        SELECT j.id FROM JobPost j
+        WHERE j.status = 'open'
+          AND j.postingType = 'PAID'
+          AND j.paidUntil IS NOT NULL
+          AND j.paidUntil < :now
+        ORDER BY j.paidUntil ASC
+        """)
+    List<Long> findCandidateExpiredPaidJobIds(@Param("now") LocalDateTime now, Pageable pageable);
 }

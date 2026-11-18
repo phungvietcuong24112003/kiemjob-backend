@@ -17,15 +17,18 @@ import java.util.Arrays;
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     private final JwtHandshakeInterceptor jwtHandshakeInterceptor;
+    private final StompHandshakeHandler stompHandshakeHandler;
     private final StompChannelInterceptor stompChannelInterceptor;
     private final String[] allowedOrigins;
 
     public WebSocketConfig(
             JwtHandshakeInterceptor jwtHandshakeInterceptor,
+            StompHandshakeHandler stompHandshakeHandler,
             StompChannelInterceptor stompChannelInterceptor,
             @Value("${app.cors.allowed-origins:http://localhost:5173,http://localhost:3000}") String allowedOriginsStr
     ) {
         this.jwtHandshakeInterceptor = jwtHandshakeInterceptor;
+        this.stompHandshakeHandler = stompHandshakeHandler;
         this.stompChannelInterceptor = stompChannelInterceptor;
         this.allowedOrigins = Arrays.stream(allowedOriginsStr.split(","))
                 .map(String::trim)
@@ -35,7 +38,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureMessageBroker(MessageBrokerRegistry config) {
-        config.enableSimpleBroker("/topic");
+        config.enableSimpleBroker("/topic", "/queue");
         config.setApplicationDestinationPrefixes("/app");
         config.setUserDestinationPrefix("/user");
     }
@@ -43,6 +46,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         registry.addEndpoint("/ws")
+                .setHandshakeHandler(stompHandshakeHandler)
                 .addInterceptors(jwtHandshakeInterceptor)
                 .setAllowedOrigins(allowedOrigins);
     }

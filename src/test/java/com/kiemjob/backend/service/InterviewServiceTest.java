@@ -50,6 +50,8 @@ class InterviewServiceTest {
     private CurrentUserService currentUserService;
     @Mock
     private EmailService emailService;
+    @Mock
+    private NotificationService notificationService;
 
     @InjectMocks
     private InterviewService interviewService;

@@ -35,6 +35,49 @@ public class JobLifecycleScheduler {
     private final JobPostRepository jobPostRepository;
     private final AccountRepository accountRepository;
     private final EmailService emailService;
+    private final com.kiemjob.backend.service.JobExpirationService jobExpirationService;
+    private final com.kiemjob.backend.service.JobPostingOrderService jobPostingOrderService;
+    private final com.kiemjob.backend.service.SearchSuggestionService searchSuggestionService;
+
+    /**
+     * Chạy định kỳ mỗi 5 phút:
+     * Quét và xử lý chuyển trạng thái 'expired' cho các tin PAID có paid_until < now.
+     * Từng tin được xử lý trong transaction độc lập (REQUIRES_NEW) qua JobExpirationService.
+     */
+    @Scheduled(cron = "${app.scheduler.expire-paid-jobs-cron:0 */5 * * * *}")
+    @SchedulerLock(name = "JobLifecycleScheduler_expirePaidJobs", lockAtLeastFor = "PT2M", lockAtMostFor = "PT10M")
+    public int expirePaidJobs() {
+        LocalDateTime now = LocalDateTime.now(VIETNAM_ZONE);
+        List<Long> candidateIds = jobPostRepository.findCandidateExpiredPaidJobIds(
+                now,
+                org.springframework.data.domain.PageRequest.of(0, 100)
+        );
+
+        int count = 0;
+        for (Long jobId : candidateIds) {
+            try {
+                if (jobExpirationService.processExpireSinglePaidJob(jobId, now)) {
+                    count++;
+                }
+            } catch (Exception e) {
+                log.error("Lỗi khi xử lý hết hạn tin trả phí #{}", jobId, e);
+            }
+        }
+        if (count > 0) {
+            log.info("JobLifecycleScheduler: Đã xử lý hết hạn cho {} tin tuyển dụng trả phí", count);
+        }
+        return count;
+    }
+
+    /**
+     * Chạy định kỳ mỗi 30 phút:
+     * Quét và tự động hủy các đơn hàng JobPostingOrder ở trạng thái pending quá hạn 48 giờ chưa thanh toán.
+     */
+    @Scheduled(cron = "${app.scheduler.cancel-pending-orders-cron:0 */30 * * * *}")
+    @SchedulerLock(name = "JobLifecycleScheduler_cancelExpiredPendingOrders", lockAtLeastFor = "PT5M", lockAtMostFor = "PT25M")
+    public int cancelExpiredPendingOrders() {
+        return jobPostingOrderService.cancelExpiredPendingOrders();
+    }
 
     /**
      * Chạy mỗi giờ (mặc định cron 0 0 * * * *):
@@ -183,6 +226,17 @@ public class JobLifecycleScheduler {
         }
 
         return sentJobIds.size();
+    }
+
+    /**
+     * Chạy định kỳ lúc 3:00 sáng hàng ngày:
+     * Dọn dẹp toàn bộ các bản ghi lịch sử tìm kiếm cũ quá 7 ngày trên toàn hệ thống.
+     */
+    @Scheduled(cron = "${app.scheduler.purge-search-history-cron:0 0 3 * * ?}")
+    @SchedulerLock(name = "JobLifecycleScheduler_purgeExpiredSearchHistory", lockAtLeastFor = "PT2M", lockAtMostFor = "PT10M")
+    @Transactional
+    public int purgeExpiredSearchHistory() {
+        return searchSuggestionService.purgeExpiredHistory();
     }
 }
 

@@ -1,16 +1,18 @@
-
 package com.kiemjob.backend.service;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.LocalDate;
-import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -36,13 +38,41 @@ public class FileStorageService {
 
     private final S3Client s3Client;
     private final String bucket;
+    private final String region;
+    private final String accessKey;
+    private final String secretKey;
+    private final String uploadDir;
 
+    @Autowired
     public FileStorageService(
             S3Client s3Client,
-            @Value("${aws.s3.bucket}") String bucket
+            @Value("${aws.s3.bucket:kiemjob-media-2026-abc123}") String bucket,
+            @Value("${aws.s3.region:ap-southeast-2}") String region,
+            @Value("${aws.s3.access-key:}") String accessKey,
+            @Value("${aws.s3.secret-key:}") String secretKey,
+            @Value("${app.upload.dir:uploads}") String uploadDir
     ) {
         this.s3Client = s3Client;
         this.bucket = bucket;
+        this.region = region;
+        this.accessKey = accessKey;
+        this.secretKey = secretKey;
+        this.uploadDir = uploadDir;
+    }
+
+    public boolean isLocalMode() {
+        return accessKey == null || accessKey.isBlank()
+                || secretKey == null || secretKey.isBlank();
+    }
+
+    public String getFileUrl(String objectKey) {
+        if (objectKey == null || objectKey.isBlank()) {
+            return null;
+        }
+        if (isLocalMode()) {
+            return "/api/uploads/" + objectKey;
+        }
+        return String.format("https://%s.s3.%s.amazonaws.com/%s", bucket, region, objectKey);
     }
 
     public String uploadImage(MultipartFile file) {
@@ -63,15 +93,13 @@ public class FileStorageService {
         String contentType = file.getContentType();
 
         if (contentType == null
-                || !ALLOWED_TYPES.contains(
-                        contentType.toLowerCase(Locale.ROOT))) {
+                || !ALLOWED_TYPES.contains(contentType.toLowerCase(Locale.ROOT))) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP"
             );
         }
 
-        // Đọc toàn bộ bytes để kiểm tra Magic Bytes (chữ ký nhị phân thực của file)
         byte[] fileBytes;
         try {
             fileBytes = file.getBytes();
@@ -99,6 +127,23 @@ public class FileStorageService {
                 + "/"
                 + UUID.randomUUID()
                 + extension;
+
+        if (isLocalMode()) {
+            try {
+                Path targetPath = Paths.get(uploadDir, objectKey);
+                Files.createDirectories(targetPath.getParent());
+                Files.write(targetPath, fileBytes);
+                log.info("Saved image locally at {}", targetPath.toAbsolutePath());
+                return objectKey;
+            } catch (IOException e) {
+                log.error("Lỗi khi lưu ảnh vào ổ đĩa cục bộ: ", e);
+                throw new ResponseStatusException(
+                        HttpStatus.INTERNAL_SERVER_ERROR,
+                        "Không thể lưu file ảnh vào hệ thống lưu trữ cục bộ.",
+                        e
+                );
+            }
+        }
 
         try (InputStream inputStream = new ByteArrayInputStream(fileBytes)) {
             PutObjectRequest request = PutObjectRequest.builder()
@@ -147,14 +192,11 @@ public class FileStorageService {
 
         boolean valid = switch (contentType) {
             case "image/jpeg" ->
-                // JPEG: FF D8 FF
                 (bytes[0] == (byte) 0xFF && bytes[1] == (byte) 0xD8 && bytes[2] == (byte) 0xFF);
             case "image/png" ->
-                // PNG: 89 50 4E 47 0D 0A 1A 0A
                 (bytes[0] == (byte) 0x89 && bytes[1] == (byte) 0x50 && bytes[2] == (byte) 0x4E && bytes[3] == (byte) 0x47
                         && bytes[4] == (byte) 0x0D && bytes[5] == (byte) 0x0A && bytes[6] == (byte) 0x1A && bytes[7] == (byte) 0x0A);
             case "image/webp" ->
-                // WebP: 'RIFF' tại 0..3 và 'WEBP' tại 8..11
                 (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
                         && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P');
             default -> false;
@@ -168,4 +210,3 @@ public class FileStorageService {
         }
     }
 }
-

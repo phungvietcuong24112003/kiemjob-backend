@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 @Service
@@ -327,5 +328,40 @@ public class ConversationService {
         }
 
         messageRepository.delete(message);
+    }
+
+    // 8. Xác định email của đối tác nhận tin trong cuộc hội thoại
+    @Transactional(readOnly = true)
+    public String getRecipientEmail(Long conversationId, String senderEmail) {
+        Conversation conversation = getConversation(conversationId);
+        Participant sender = requireParticipant(conversation, senderEmail);
+
+        if ("candidate".equals(sender.type())) {
+            // Người gửi là ứng viên -> Người nhận là nhà tuyển dụng
+            Recruiter recruiter = recruiterRepository.findById(conversation.getRecruiterId())
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.NOT_FOUND,
+                            "Không tìm thấy thông tin nhà tuyển dụng trong cuộc hội thoại"));
+
+            Account account = accountRepository.findById(recruiter.getAccountId())
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.NOT_FOUND,
+                            "Không tìm thấy tài khoản của nhà tuyển dụng"));
+
+            return account.getEmail() != null ? account.getEmail().trim().toLowerCase(Locale.ROOT) : null;
+        } else {
+            // Người gửi là nhà tuyển dụng -> Người nhận là ứng viên
+            Candidate candidate = candidateRepository.findById(conversation.getCandidateId())
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.NOT_FOUND,
+                            "Không tìm thấy thông tin ứng viên trong cuộc hội thoại"));
+
+            Account account = accountRepository.findById(candidate.getAccountId())
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.NOT_FOUND,
+                            "Không tìm thấy tài khoản của ứng viên"));
+
+            return account.getEmail() != null ? account.getEmail().trim().toLowerCase(Locale.ROOT) : null;
+        }
     }
 }

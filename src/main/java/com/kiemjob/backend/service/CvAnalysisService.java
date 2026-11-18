@@ -115,11 +115,17 @@ public class CvAnalysisService {
         if (currentPdfOpt.isPresent()) {
             CvPdfFile pdfFile = currentPdfOpt.get();
             try {
-                GetObjectRequest getObjectRequest = GetObjectRequest.builder()
-                        .bucket(pdfFile.getBucketName())
-                        .key(pdfFile.getObjectKey())
-                        .build();
-                byte[] pdfBytes = s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+                byte[] pdfBytes;
+                java.nio.file.Path localPath = java.nio.file.Paths.get("uploads", pdfFile.getObjectKey());
+                if (java.nio.file.Files.exists(localPath)) {
+                    pdfBytes = java.nio.file.Files.readAllBytes(localPath);
+                } else {
+                    GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                            .bucket(pdfFile.getBucketName())
+                            .key(pdfFile.getObjectKey())
+                            .build();
+                    pdfBytes = s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+                }
                 String extracted = pdfTextExtractor.extractText(pdfBytes);
                 if (extracted != null && extracted.trim().length() >= 100) {
                     cvText = extracted.trim();
@@ -266,11 +272,17 @@ public class CvAnalysisService {
         if (currentPdfOpt.isPresent()) {
             CvPdfFile pdfFile = currentPdfOpt.get();
             try {
-                GetObjectRequest getObjectRequest = GetObjectRequest.builder()
-                        .bucket(pdfFile.getBucketName())
-                        .key(pdfFile.getObjectKey())
-                        .build();
-                byte[] pdfBytes = s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+                byte[] pdfBytes;
+                java.nio.file.Path localPath = java.nio.file.Paths.get("uploads", pdfFile.getObjectKey());
+                if (java.nio.file.Files.exists(localPath)) {
+                    pdfBytes = java.nio.file.Files.readAllBytes(localPath);
+                } else {
+                    GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                            .bucket(pdfFile.getBucketName())
+                            .key(pdfFile.getObjectKey())
+                            .build();
+                    pdfBytes = s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+                }
                 String extracted = pdfTextExtractor.extractText(pdfBytes);
                 if (extracted != null && extracted.trim().length() >= 100) {
                     cvText = extracted.trim();

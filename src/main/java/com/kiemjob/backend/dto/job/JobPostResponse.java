@@ -37,6 +37,13 @@ public class JobPostResponse {
     private Boolean isFeatured = false;
     private LocalDateTime featuredUntil;
 
+    private String postingType;
+    private String moderationStatus;
+    private String rejectionReason;
+    private Integer durationDays;
+    private LocalDateTime paidUntil;
+    private Boolean isPaidActive;
+
     private java.util.List<JobAddressResponse> addresses = new java.util.ArrayList<>();
     private String location;
 
@@ -82,6 +89,16 @@ public class JobPostResponse {
                 && (entity.getFeaturedUntil() == null || entity.getFeaturedUntil().isAfter(LocalDateTime.now()));
         response.setIsFeatured(activeFeatured);
         response.setFeaturedUntil(entity.getFeaturedUntil());
+
+        response.setPostingType(entity.getPostingType());
+        response.setModerationStatus(entity.getModerationStatus());
+        response.setRejectionReason(entity.getRejectionReason());
+        response.setDurationDays(entity.getDurationDays());
+        response.setPaidUntil(entity.getPaidUntil());
+        boolean paidActive = "PAID".equalsIgnoreCase(entity.getPostingType())
+                && entity.getPaidUntil() != null
+                && entity.getPaidUntil().isAfter(LocalDateTime.now());
+        response.setIsPaidActive(paidActive);
 
         if (addresses != null) {
             response.setAddresses(addresses);

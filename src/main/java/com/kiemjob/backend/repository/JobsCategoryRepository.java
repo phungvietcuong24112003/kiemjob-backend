@@ -13,4 +13,12 @@ public interface JobsCategoryRepository
     boolean existsByName(String name);
 
     boolean existsByNameAndIdNot(String name, Long id);
+
+    @org.springframework.data.jpa.repository.Query(value = """
+        SELECT name FROM jobs_categories
+        WHERE LOWER(name) LIKE LOWER(CONCAT('%', :query, '%'))
+        LIMIT :limit
+        """, nativeQuery = true)
+    List<String> findNamesMatching(@org.springframework.data.repository.query.Param("query") String query,
+                                  @org.springframework.data.repository.query.Param("limit") int limit);
 }

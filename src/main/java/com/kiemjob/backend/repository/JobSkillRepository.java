@@ -11,6 +11,9 @@ public interface JobSkillRepository
 
     List<JobSkill> findByJobPost_IdOrderByIdAsc(Long jobId);
 
+    List<JobSkill> findByJobPost_IdIn(java.util.Collection<Long> jobIds);
+
+
     Optional<JobSkill> findByIdAndJobPost_Id(
             Long id,
             Long jobId

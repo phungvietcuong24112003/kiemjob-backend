@@ -8,6 +8,7 @@ import com.kiemjob.backend.entity.JobsCategory;
 import com.kiemjob.backend.entity.Recruiter;
 import com.kiemjob.backend.repository.CompanyRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
+import com.kiemjob.backend.repository.JobPostingOrderRepository;
 import com.kiemjob.backend.repository.JobsCategoryRepository;
 import com.kiemjob.backend.repository.RecruiterRepository;
 
@@ -41,6 +42,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -59,6 +61,9 @@ public class JobPostService {
     private final JobModerationRepository jobModerationRepository;
     private final CurrentUserService currentUserService;
     private final EmailService emailService;
+    private final JobPostingQuotaService jobPostingQuotaService;
+    private final JobPostingOrderRepository jobPostingOrderRepository;
+    private final JobPostingOrderService jobPostingOrderService;
 
     public JobPostService(
             JobPostRepository jobPostRepository,
@@ -72,7 +77,10 @@ public class JobPostService {
             JobAddressService jobAddressService,
             JobModerationRepository jobModerationRepository,
             CurrentUserService currentUserService,
-            EmailService emailService) {
+            EmailService emailService,
+            JobPostingQuotaService jobPostingQuotaService,
+            JobPostingOrderRepository jobPostingOrderRepository,
+            JobPostingOrderService jobPostingOrderService) {
         super();
         this.jobPostRepository = jobPostRepository;
         this.companyRepository = companyRepository;
@@ -86,6 +94,9 @@ public class JobPostService {
         this.jobModerationRepository = jobModerationRepository;
         this.currentUserService = currentUserService;
         this.emailService = emailService;
+        this.jobPostingQuotaService = jobPostingQuotaService;
+        this.jobPostingOrderRepository = jobPostingOrderRepository;
+        this.jobPostingOrderService = jobPostingOrderService;
     }
 
     @Transactional
@@ -130,13 +141,31 @@ public class JobPostService {
             }
             jobPost.setStatus(targetStatus);
             if ("open".equals(targetStatus)) {
+                jobPost.setModerationStatus("APPROVED");
                 jobPost.setPostedAt(LocalDateTime.now());
+                if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
+                    int duration = jobPost.getDurationDays() != null ? jobPost.getDurationDays() : 30;
+                    jobPost.setPaidUntil(LocalDateTime.now().plusDays(duration));
+                }
             } else {
+                jobPost.setModerationStatus("DRAFT");
                 jobPost.setPostedAt(null);
             }
         } else {
             jobPost.setStatus("draft");
             jobPost.setPostedAt(null);
+
+            boolean submitForReview = !Boolean.FALSE.equals(request.getSubmitForReview());
+            if (submitForReview) {
+                jobPost.setModerationStatus("PENDING_REVIEW");
+                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
+                    // Kiểm tra và khóa quota FREE theo Company
+                    jobPostingQuotaService.validateAndLockFreeQuota(company.getId());
+                }
+            } else {
+                // Bản nháp chưa gửi duyệt: không chiếm quota
+                jobPost.setModerationStatus("DRAFT");
+            }
         }
 
         try {
@@ -296,6 +325,9 @@ public class JobPostService {
         JobPost jobPost = findJobPost(id);
         assertJobPostAccess(jobPost);
 
+        Long companyId = jobPost.getCompany().getId();
+        boolean isAdmin = currentUserService.isAdmin();
+
         JobsCategory category = jobsCategoryRepository
                 .findById(request.getCategoryId())
                 .orElseThrow(() -> notFound("Không tìm thấy danh mục"));
@@ -304,12 +336,21 @@ public class JobPostService {
         applyRequest(jobPost, request);
 
         // Nhà tuyển dụng cập nhật tin không được tự ý kích hoạt 'open' (phải chờ admin duyệt lại)
-        if (!currentUserService.isAdmin()) {
+        if (!isAdmin) {
             if ("closed".equalsIgnoreCase(request.getStatus())) {
                 jobPost.setStatus("closed");
             } else {
+                boolean submitForReview = !Boolean.FALSE.equals(request.getSubmitForReview());
                 jobPost.setStatus("draft");
                 jobPost.setPostedAt(null);
+                if (submitForReview) {
+                    jobPost.setModerationStatus("PENDING_REVIEW");
+                    if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
+                        jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
+                    }
+                } else {
+                    jobPost.setModerationStatus("DRAFT");
+                }
             }
         } else {
             if ("open".equals(jobPost.getStatus()) && jobPost.getPostedAt() == null) {
@@ -337,6 +378,10 @@ public class JobPostService {
         JobPost jobPost = findJobPost(id);
         assertJobPostAccess(jobPost);
 
+        if (jobPostingOrderRepository.existsByJobPost_Id(id)) {
+            throw conflict("Không thể xóa vĩnh viễn tin tuyển dụng này vì đã có dữ liệu đơn hàng và đối soát tài chính. Vui lòng chọn đóng tin.");
+        }
+
         try {
             jobAddressRepository.deleteByJobPost_Id(id);
             postSpecializationRepository.deleteByJobPost_Id(id);
@@ -356,67 +401,83 @@ public class JobPostService {
     @Transactional
     public JobPostResponse updateStatus(Long id, String status, String reason) {
         validateStatusFilter(status);
-        JobPost jobPost = findJobPost(id);
-        assertJobPostAccess(jobPost);
+
+        Long companyId = jobPostRepository.findCompanyIdByJobId(id)
+                .orElseThrow(() -> notFound("Không tìm thấy tin tuyển dụng có ID: " + id));
 
         boolean isAdmin = currentUserService.isAdmin();
 
-        // Chỉ Quản trị viên mới có quyền phê duyệt công khai tin tuyển dụng ('open')
-        if ("open".equalsIgnoreCase(status) && !isAdmin) {
-            throw new ResponseStatusException(
-                    HttpStatus.FORBIDDEN,
-                    "Chỉ Quản trị viên mới có quyền phê duyệt công khai tin tuyển dụng"
-            );
-        }
+        // 1. Khóa Company trước
+        companyRepository.findByIdWithLock(companyId);
 
-        jobPost.setStatus(status);
-        if ("open".equals(status)) {
-            if (jobPost.getPostedAt() == null) {
-                jobPost.setPostedAt(LocalDateTime.now());
-            }
+        // 2. Khóa JobPost sau
+        JobPost jobPost = jobPostRepository.findByIdWithLock(id)
+                .orElseThrow(() -> notFound("Không tìm thấy tin tuyển dụng có ID: " + id));
 
-            // Nếu Admin duyệt mở tin, cập nhật kết quả kiểm duyệt gần nhất thành 'approved'
-            if (isAdmin) {
-                Account adminAccount = currentUserService.currentAccount().orElse(null);
-                jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(id)
-                        .ifPresentOrElse(
-                                mod -> {
-                                    mod.setModerationStatus("approved");
-                                    mod.setReviewedBy(adminAccount);
-                                    mod.setReviewedAt(LocalDateTime.now());
-                                    jobModerationRepository.save(mod);
-                                },
-                                () -> {
-                                    JobModeration newMod = new JobModeration();
-                                    newMod.setJobPost(jobPost);
-                                    newMod.setModerationStatus("approved");
-                                    newMod.setReviewedBy(adminAccount);
-                                    newMod.setReviewedAt(LocalDateTime.now());
-                                    newMod.setResult(new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode()
-                                            .put("note", "Phê duyệt thủ công bởi Quản trị viên"));
-                                    jobModerationRepository.save(newMod);
-                                }
+        assertJobPostAccess(jobPost);
+
+        Account adminAccount = currentUserService.currentAccount().orElse(null);
+
+        // Nhà tuyển dụng thao tác chuyển trạng thái
+        if (!isAdmin) {
+            if ("closed".equalsIgnoreCase(status)) {
+                // Đóng tin -> giải phóng quota nếu là FREE
+                jobPost.setStatus("closed");
+            } else if ("open".equalsIgnoreCase(status)) {
+                // Mở lại tin đã đóng
+                if (!"closed".equalsIgnoreCase(jobPost.getStatus())) {
+                    throw new ResponseStatusException(
+                            HttpStatus.FORBIDDEN,
+                            "Chỉ Quản trị viên mới có quyền phê duyệt công khai tin tuyển dụng"
+                    );
+                }
+
+                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
+                    jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
+                    jobPost.setStatus("open");
+                } else if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
+                    if (jobPost.getPaidUntil() != null && jobPost.getPaidUntil().isAfter(LocalDateTime.now())) {
+                        jobPost.setStatus("open");
+                    } else {
+                        throw new ResponseStatusException(
+                                HttpStatus.BAD_REQUEST,
+                                "Tin tuyển dụng trả phí đã hết hạn hiển thị. Vui lòng tạo đơn gia hạn trước khi mở lại."
                         );
-
-                // Gửi email thông báo phê duyệt công khai cho nhà tuyển dụng
-                sendModerationEmail(jobPost, "approved", reason);
+                    }
+                }
+            } else {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Không thể chuyển trạng thái tùy ý");
             }
-        } else if ("closed".equals(status) && isAdmin) {
-            // Nếu Admin từ chối hoặc đóng tin tuyển dụng
-            Account adminAccount = currentUserService.currentAccount().orElse(null);
-            jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(id)
-                    .ifPresent(mod -> {
-                        // Cho phép từ chối cả tin đang pending_review, error hoặc chưa duyệt
-                        if (!"approved".equals(mod.getModerationStatus())) {
-                            mod.setModerationStatus("rejected");
-                            mod.setReviewedBy(adminAccount);
-                            mod.setReviewedAt(LocalDateTime.now());
-                            jobModerationRepository.save(mod);
-                        }
-                    });
+        } else {
+            // Quản trị viên thao tác
+            if ("open".equalsIgnoreCase(status)) {
+                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
+                    jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
+                    jobPost.setStatus("open");
+                    jobPost.setModerationStatus("APPROVED");
+                    if (jobPost.getPostedAt() == null) {
+                        jobPost.setPostedAt(LocalDateTime.now());
+                    }
+                } else if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
+                    // Tin PAID: Duyệt tin thành APPROVED nhưng để status 'draft' chờ Recruiter thanh toán
+                    jobPost.setModerationStatus("APPROVED");
+                    jobPost.setStatus("draft");
+                    jobPostingOrderService.createOrderForApprovedPaidJob(jobPost, adminAccount);
+                }
 
-            // Gửi email thông báo từ chối tin tuyển dụng cho nhà tuyển dụng
-            sendModerationEmail(jobPost, "rejected", reason);
+                saveJobModerationRecord(jobPost, adminAccount, "approved", reason);
+                sendModerationEmail(jobPost, "approved", reason);
+
+            } else if ("closed".equalsIgnoreCase(status)) {
+                jobPost.setStatus("closed");
+                jobPost.setModerationStatus("REJECTED");
+                jobPost.setRejectionReason(reason);
+
+                saveJobModerationRecord(jobPost, adminAccount, "rejected", reason);
+                sendModerationEmail(jobPost, "rejected", reason);
+            } else {
+                jobPost.setStatus(status);
+            }
         }
 
         JobPost savedPost = jobPostRepository.saveAndFlush(jobPost);
@@ -425,6 +486,37 @@ public class JobPostService {
         jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(savedPost.getId())
                 .ifPresent(m -> response.setLatestModeration(JobModerationResponse.fromEntity(m)));
         return response;
+    }
+
+    @Transactional
+    public JobPostResponse adminModerateJob(Long id, com.kiemjob.backend.dto.job.AdminModerateJobRequest request) {
+        if (!currentUserService.isAdmin()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Chỉ Quản trị viên mới có quyền kiểm duyệt tin");
+        }
+        String status = "APPROVED".equalsIgnoreCase(request.getDecision()) ? "open" : "closed";
+        return updateStatus(id, status, request.getReason());
+    }
+
+    private void saveJobModerationRecord(JobPost jobPost, Account adminAccount, String status, String note) {
+        jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(jobPost.getId())
+                .ifPresentOrElse(
+                        mod -> {
+                            mod.setModerationStatus(status);
+                            mod.setReviewedBy(adminAccount);
+                            mod.setReviewedAt(LocalDateTime.now());
+                            jobModerationRepository.save(mod);
+                        },
+                        () -> {
+                            JobModeration newMod = new JobModeration();
+                            newMod.setJobPost(jobPost);
+                            newMod.setModerationStatus(status);
+                            newMod.setReviewedBy(adminAccount);
+                            newMod.setReviewedAt(LocalDateTime.now());
+                            newMod.setResult(new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode()
+                                    .put("note", note != null ? note : ("Kiểm duyệt bởi Quản trị viên: " + status)));
+                            jobModerationRepository.save(newMod);
+                        }
+                );
     }
 
     private void sendModerationEmail(JobPost jobPost, String decision, String reason) {
@@ -491,14 +583,40 @@ public class JobPostService {
         jobPost.setTitle(request.getTitle().trim());
         jobPost.setEducationalRequirement(
                 normalize(request.getEducationalRequirement()));
-        if (request.getApplicationDeadline() != null && !request.getApplicationDeadline().equals(jobPost.getApplicationDeadline())) {
-            jobPost.setExpirationReminderSent(false);
+
+        if (request.getApplicationDeadline() != null) {
+            if (request.getApplicationDeadline().isBefore(LocalDate.now())) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Hạn chót nộp hồ sơ (" + request.getApplicationDeadline() + ") không được ở trong quá khứ hoặc trước ngày hôm nay (" + LocalDate.now() + ")"
+                );
+            }
+            if (!request.getApplicationDeadline().equals(jobPost.getApplicationDeadline())) {
+                jobPost.setExpirationReminderSent(false);
+            }
         }
         jobPost.setApplicationDeadline(request.getApplicationDeadline());
         jobPost.setVacancies(request.getVacancies());
         jobPost.setWorkingMode(request.getWorkingMode());
         jobPost.setSalaryMin(request.getSalaryMin());
         jobPost.setSalaryMax(request.getSalaryMax());
+
+        if (request.getPostingType() != null && !request.getPostingType().isBlank()) {
+            jobPost.setPostingType(request.getPostingType().trim().toUpperCase());
+        }
+        if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
+            if (request.getDurationDays() != null && request.getDurationDays() >= 3) {
+                jobPost.setDurationDays(request.getDurationDays());
+            } else if (jobPost.getDurationDays() == null) {
+                jobPost.setDurationDays(30);
+            }
+            // Nếu là tin PAID mà chưa có hạn nộp hồ sơ thì tự động gán theo số ngày trả phí
+            if (jobPost.getApplicationDeadline() == null) {
+                jobPost.setApplicationDeadline(LocalDate.now().plusDays(jobPost.getDurationDays()));
+            }
+        } else {
+            jobPost.setDurationDays(null);
+        }
     }
 
     private void validateSalary(BigDecimal min, BigDecimal max) {

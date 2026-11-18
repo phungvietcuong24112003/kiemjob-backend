@@ -2,8 +2,7 @@ package com.kiemjob.backend.controller;
 
 import com.kiemjob.backend.dto.savedjob.SavedJobRequest;
 import com.kiemjob.backend.dto.savedjob.SavedJobResponse;
-import com.kiemjob.backend.entity.Account;
-import com.kiemjob.backend.repository.AccountRepository;
+import com.kiemjob.backend.security.CurrentUserService;
 import com.kiemjob.backend.service.SavedJobService;
 
 import jakarta.validation.Valid;
@@ -13,7 +12,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
 
@@ -24,7 +22,7 @@ import java.util.List;
 public class SavedJobController {
 
     private final SavedJobService savedJobService;
-    private final AccountRepository accountRepository;
+    private final CurrentUserService currentUserService;
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
@@ -32,7 +30,7 @@ public class SavedJobController {
             Authentication authentication,
             @Valid @RequestBody SavedJobRequest request) {
 
-        Long accountId = getAccountId(authentication);
+        Long accountId = currentUserService.requireAccount().getId();
         return savedJobService.saveJob(accountId, request);
     }
 
@@ -40,7 +38,7 @@ public class SavedJobController {
     public List<SavedJobResponse> getSavedJobs(
             Authentication authentication) {
 
-        Long accountId = getAccountId(authentication);
+        Long accountId = currentUserService.requireAccount().getId();
         return savedJobService.getSavedJobs(accountId);
     }
 
@@ -49,7 +47,7 @@ public class SavedJobController {
             Authentication authentication,
             @PathVariable Long jobId) {
 
-        Long accountId = getAccountId(authentication);
+        Long accountId = currentUserService.requireAccount().getId();
         return savedJobService.isSaved(accountId, jobId);
     }
 
@@ -59,30 +57,7 @@ public class SavedJobController {
             Authentication authentication,
             @PathVariable Long jobId) {
 
-        Long accountId = getAccountId(authentication);
+        Long accountId = currentUserService.requireAccount().getId();
         savedJobService.removeSavedJob(accountId, jobId);
-    }
-
-    private Long getAccountId(Authentication authentication) {
-        if (authentication == null
-                || !authentication.isAuthenticated()
-                || authentication.getName() == null
-                || authentication.getName().isBlank()) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.UNAUTHORIZED,
-                    "Bạn chưa đăng nhập hoặc phiên đăng nhập không hợp lệ"
-            );
-        }
-
-        String email = authentication.getName();
-
-        Account account = accountRepository.findByEmailIgnoreCase(email)
-                .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.UNAUTHORIZED,
-                        "Không tìm thấy tài khoản đăng nhập"
-                ));
-
-        return account.getId();
     }
 }

@@ -28,7 +28,7 @@ public class CandidateLink {
         return id;
     }
 
-    public Candidate getCandidate() {
+public Candidate getCandidate() {
         return candidate;
     }
 

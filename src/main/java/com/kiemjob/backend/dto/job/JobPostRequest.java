@@ -61,5 +61,17 @@ public class JobPostRequest {
     )
     private String status = "draft";
 
+    @Pattern(
+        regexp = "FREE|PAID",
+        message = "Loại tin đăng chỉ nhận FREE hoặc PAID"
+    )
+    private String postingType = "FREE";
+
+    @Min(value = 3, message = "Số ngày hiển thị tối thiểu là 3 ngày")
+    @Max(value = 90, message = "Số ngày hiển thị tối đa là 90 ngày")
+    private Integer durationDays;
+
+    private Boolean submitForReview = true;
+
     private java.util.List<JobAddressRequest> addresses;
 }

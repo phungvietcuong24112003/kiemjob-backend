@@ -70,4 +70,19 @@ public class JobPost {
 
     @Column(name = "featured_reminder_sent", nullable = false)
     private Boolean featuredReminderSent = false;
+
+    @Column(name = "posting_type", nullable = false, length = 10)
+    private String postingType = "FREE";
+
+    @Column(name = "moderation_status", nullable = false, length = 30)
+    private String moderationStatus = "DRAFT";
+
+    @Column(name = "rejection_reason", columnDefinition = "TEXT")
+    private String rejectionReason;
+
+    @Column(name = "duration_days")
+    private Integer durationDays;
+
+    @Column(name = "paid_until")
+    private LocalDateTime paidUntil;
 }

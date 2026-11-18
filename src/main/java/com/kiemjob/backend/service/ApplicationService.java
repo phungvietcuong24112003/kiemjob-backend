@@ -10,8 +10,11 @@ import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.ApplicationStatus;
 import com.kiemjob.backend.entity.Candidate;
+import com.kiemjob.backend.entity.Cv;
 import com.kiemjob.backend.entity.JobPost;
+import com.kiemjob.backend.entity.NotificationType;
 import com.kiemjob.backend.entity.Recruiter;
+import com.kiemjob.backend.repository.AccountRepository;
 import com.kiemjob.backend.repository.ApplicationRepository;
 import com.kiemjob.backend.repository.CvRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
@@ -20,9 +23,9 @@ import com.kiemjob.backend.security.CurrentUserService;
 import com.kiemjob.backend.service.email.EmailService;
 import com.kiemjob.backend.specification.ApplicationSpecification;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -32,24 +35,91 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 @Transactional
 public class ApplicationService {
+
+    public static final ZoneId VIETNAM_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
 
     private final ApplicationRepository applicationRepository;
     private final JobPostRepository jobPostRepository;
     private final CvRepository cvRepository;
-    private final com.kiemjob.backend.repository.AccountRepository accountRepository;
+    private final AccountRepository accountRepository;
     private final CurrentUserService currentUserService;
     private final CvOwnershipService cvOwnershipService;
     private final EmailService emailService;
     private final CvAnalysisService cvAnalysisService;
     private final AiRateLimiter aiRateLimiter;
+    private final Clock clock;
+
+    @Autowired(required = false)
+    private CandidateInteractionService candidateInteractionService;
+
+    @Autowired(required = false)
+    private NotificationService notificationService;
+
+    public void setCandidateInteractionService(CandidateInteractionService candidateInteractionService) {
+        this.candidateInteractionService = candidateInteractionService;
+    }
+
+    public void setNotificationService(NotificationService notificationService) {
+        this.notificationService = notificationService;
+    }
+
+    @Autowired
+
+    public ApplicationService(
+            ApplicationRepository applicationRepository,
+            JobPostRepository jobPostRepository,
+            CvRepository cvRepository,
+            AccountRepository accountRepository,
+            CurrentUserService currentUserService,
+            CvOwnershipService cvOwnershipService,
+            EmailService emailService,
+            CvAnalysisService cvAnalysisService,
+            AiRateLimiter aiRateLimiter,
+            Clock clock
+    ) {
+        this.applicationRepository = applicationRepository;
+        this.jobPostRepository = jobPostRepository;
+        this.cvRepository = cvRepository;
+        this.accountRepository = accountRepository;
+        this.currentUserService = currentUserService;
+        this.cvOwnershipService = cvOwnershipService;
+        this.emailService = emailService;
+        this.cvAnalysisService = cvAnalysisService;
+        this.aiRateLimiter = aiRateLimiter;
+        this.clock = clock != null ? clock : Clock.system(VIETNAM_ZONE);
+    }
+
+    public ApplicationService(
+            ApplicationRepository applicationRepository,
+            JobPostRepository jobPostRepository,
+            CvRepository cvRepository,
+            AccountRepository accountRepository,
+            CurrentUserService currentUserService,
+            CvOwnershipService cvOwnershipService,
+            EmailService emailService,
+            CvAnalysisService cvAnalysisService,
+            AiRateLimiter aiRateLimiter
+    ) {
+        this(applicationRepository, jobPostRepository, cvRepository, accountRepository,
+                currentUserService, cvOwnershipService, emailService, cvAnalysisService,
+                aiRateLimiter, Clock.system(VIETNAM_ZONE));
+    }
 
     public ApplicationResponse apply(
             Long jobPostId,
@@ -64,9 +134,29 @@ public class ApplicationService {
             .orElseThrow(() -> new ResponseStatusException(
                 HttpStatus.NOT_FOUND, "Không tìm thấy tin tuyển dụng"));
 
-        if (!"published".equalsIgnoreCase(jobPost.getStatus())) {
-            throw new ResponseStatusException(
-                HttpStatus.BAD_REQUEST, "Tin tuyển dụng chưa được công khai");
+        String status = jobPost.getStatus();
+        if (!"open".equalsIgnoreCase(status)) {
+            if (status == null || "draft".equalsIgnoreCase(status)) {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng chưa được mở ứng tuyển");
+            } else if ("closed".equalsIgnoreCase(status)) {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng đã đóng, không còn nhận hồ sơ");
+            } else if ("expired".equalsIgnoreCase(status)) {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng đã hết hạn nộp hồ sơ");
+            } else {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng không ở trạng thái nhận hồ sơ");
+            }
+        }
+
+        if (jobPost.getApplicationDeadline() != null) {
+            LocalDate today = LocalDate.now(clock.withZone(VIETNAM_ZONE));
+            if (today.isAfter(jobPost.getApplicationDeadline())) {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng đã hết hạn nộp hồ sơ");
+            }
         }
 
         if (applicationRepository.existsByJobPost_IdAndCv_Id(jobPostId, request.getCvId())) {
@@ -82,7 +172,27 @@ public class ApplicationService {
 
         try {
             Application saved = applicationRepository.saveAndFlush(application);
-            return ApplicationResponse.fromEntity(saved, accountRepository);
+            if (candidateInteractionService != null) {
+                try {
+                    candidateInteractionService.recordApply(candidate.getId(), jobPost.getId());
+                } catch (Exception ex) {
+                    log.warn("Không thể ghi nhận tương tác APPLY: {}", ex.getMessage());
+                }
+            }
+            if (notificationService != null && jobPost.getPostedBy() != null && jobPost.getPostedBy().getAccountId() != null) {
+                try {
+                    notificationService.createNotification(
+                            jobPost.getPostedBy().getAccountId(),
+                            "Có ứng viên mới ứng tuyển",
+                            "Ứng viên " + (candidate.getFullname() != null ? candidate.getFullname() : "mới") + " vừa nộp hồ sơ vào vị trí \"" + jobPost.getTitle() + "\"",
+                            NotificationType.APPLICATION,
+                            saved.getId()
+                    );
+                } catch (Exception ex) {
+                    log.warn("Không thể tạo thông báo APPLY cho recruiter: {}", ex.getMessage());
+                }
+            }
+            return toSingleResponse(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                 HttpStatus.CONFLICT,
@@ -94,41 +204,21 @@ public class ApplicationService {
     public List<ApplicationResponse> getApplicationsForCurrentUser(Long cvId, Long candidateId) {
         if (currentUserService.isAdmin()) {
             if (cvId != null) {
-                return applicationRepository
-                    .findByCv_IdOrderByAppliedAtDesc(cvId)
-                    .stream()
-                    .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-                    .toList();
+                return toResponseList(applicationRepository.findByCv_IdOrderByAppliedAtDesc(cvId));
             }
             if (candidateId != null) {
-                return applicationRepository
-                    .findByCv_Candidate_IdOrderByAppliedAtDesc(candidateId)
-                    .stream()
-                    .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-                    .toList();
+                return toResponseList(applicationRepository.findByCv_Candidate_IdOrderByAppliedAtDesc(candidateId));
             }
-            return applicationRepository
-                .findAll()
-                .stream()
-                .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-                .toList();
+            return toResponseList(applicationRepository.findAll());
         }
 
         Candidate candidate = currentUserService.requireCandidate();
         if (cvId != null) {
             cvOwnershipService.checkOwnership(cvId, candidate.getAccountId());
-            return applicationRepository
-                .findByCv_IdOrderByAppliedAtDesc(cvId)
-                .stream()
-                .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-                .toList();
+            return toResponseList(applicationRepository.findByCv_IdOrderByAppliedAtDesc(cvId));
         }
 
-        return applicationRepository
-            .findByCv_Candidate_AccountIdOrderByAppliedAtDesc(candidate.getAccountId())
-            .stream()
-            .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-            .toList();
+        return toResponseList(applicationRepository.findByCv_Candidate_AccountIdOrderByAppliedAtDesc(candidate.getAccountId()));
     }
 
     @Transactional(readOnly = true)
@@ -146,11 +236,7 @@ public class ApplicationService {
             }
         }
 
-        return applicationRepository
-            .findByJobPost_IdOrderByAppliedAtDesc(jobPostId)
-            .stream()
-            .map(a -> ApplicationResponse.fromEntity(a, accountRepository))
-            .toList();
+        return toResponseList(applicationRepository.findByJobPost_IdOrderByAppliedAtDesc(jobPostId));
     }
 
     @Transactional(readOnly = true)
@@ -180,8 +266,7 @@ public class ApplicationService {
                 keyword
         );
 
-        return applicationRepository.findAll(spec, pageable)
-                .map(a -> ApplicationResponse.fromEntity(a, accountRepository));
+        return toResponsePage(applicationRepository.findAll(spec, pageable));
     }
 
     @Transactional(readOnly = true)
@@ -207,8 +292,7 @@ public class ApplicationService {
                 keyword
         );
 
-        return applicationRepository.findAll(spec, pageable)
-                .map(a -> ApplicationResponse.fromEntity(a, accountRepository));
+        return toResponsePage(applicationRepository.findAll(spec, pageable));
     }
 
     public ApplicationResponse getById(Long id) {
@@ -217,7 +301,7 @@ public class ApplicationService {
                 HttpStatus.NOT_FOUND, "Không tìm thấy hồ sơ ứng tuyển"));
 
         if (currentUserService.isAdmin()) {
-            return ApplicationResponse.fromEntity(application, accountRepository);
+            return toSingleResponse(application);
         }
 
         Account account = currentUserService.requireAccount();
@@ -226,7 +310,7 @@ public class ApplicationService {
         if ("candidate".equalsIgnoreCase(account.getRole())) {
             if (application.getCv() != null && application.getCv().getCandidate() != null
                     && account.getId().equals(application.getCv().getCandidate().getAccountId())) {
-                return ApplicationResponse.fromEntity(application, accountRepository);
+                return toSingleResponse(application);
             }
             throw new ResponseStatusException(
                 HttpStatus.NOT_FOUND, "Không tìm thấy hồ sơ ứng tuyển");
@@ -246,7 +330,7 @@ public class ApplicationService {
                     sendNotificationEmail(application, ApplicationStatus.VIEWED.getValue());
                 }
 
-                return ApplicationResponse.fromEntity(application, accountRepository);
+                return toSingleResponse(application);
             }
             throw new ResponseStatusException(
                 HttpStatus.NOT_FOUND, "Không tìm thấy hồ sơ ứng tuyển");
@@ -290,9 +374,24 @@ public class ApplicationService {
         // Gửi email thông báo cho ứng viên khi trạng thái đơn ứng tuyển thay đổi
         if (!targetStatus.getValue().equalsIgnoreCase(oldStatus)) {
             sendNotificationEmail(saved, targetStatus.getValue());
+            if (notificationService != null && saved.getCv() != null && saved.getCv().getCandidate() != null
+                    && saved.getCv().getCandidate().getAccountId() != null) {
+                try {
+                    String jobTitle = saved.getJobPost() != null ? saved.getJobPost().getTitle() : "tin tuyển dụng";
+                    notificationService.createNotification(
+                            saved.getCv().getCandidate().getAccountId(),
+                            "Cập nhật trạng thái ứng tuyển",
+                            "Hồ sơ ứng tuyển vị trí \"" + jobTitle + "\" của bạn đã được chuyển sang: " + targetStatus.getLabel(),
+                            NotificationType.APPLICATION,
+                            saved.getId()
+                    );
+                } catch (Exception ex) {
+                    log.warn("Không thể tạo thông báo cập nhật trạng thái ứng tuyển cho ứng viên: {}", ex.getMessage());
+                }
+            }
         }
 
-        return ApplicationResponse.fromEntity(saved, accountRepository);
+        return toSingleResponse(saved);
     }
 
     public BulkApplicationStatusResponse bulkUpdateStatus(BulkApplicationStatusRequest request) {
@@ -417,6 +516,79 @@ public class ApplicationService {
         }
 
         applicationRepository.delete(application);
+    }
+
+    private Map<Long, String> fetchCandidateEmails(Collection<Application> applications) {
+        if (applications == null || applications.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        Set<Long> accountIds = applications.stream()
+                .filter(Objects::nonNull)
+                .map(Application::getCv)
+                .filter(Objects::nonNull)
+                .map(Cv::getCandidate)
+                .filter(Objects::nonNull)
+                .map(Candidate::getAccountId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+
+        if (accountIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        return accountRepository.findAllById(accountIds).stream()
+                .filter(Objects::nonNull)
+                .filter(a -> a.getId() != null && a.getEmail() != null)
+                .collect(Collectors.toMap(Account::getId, Account::getEmail, (existing, replacement) -> existing));
+    }
+
+    private ApplicationResponse toResponse(Application application, Map<Long, String> emailByAccountId) {
+        if (application == null) {
+            return null;
+        }
+        String email = null;
+        if (application.getCv() != null && application.getCv().getCandidate() != null) {
+            Long accountId = application.getCv().getCandidate().getAccountId();
+            if (accountId != null && emailByAccountId != null) {
+                email = emailByAccountId.get(accountId);
+            }
+        }
+        return ApplicationResponse.fromEntity(application, email);
+    }
+
+    private List<ApplicationResponse> toResponseList(List<Application> applications) {
+        if (applications == null || applications.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<Long, String> emails = fetchCandidateEmails(applications);
+        return applications.stream()
+                .map(app -> toResponse(app, emails))
+                .toList();
+    }
+
+    private Page<ApplicationResponse> toResponsePage(Page<Application> page) {
+        if (page == null || page.isEmpty()) {
+            return Page.empty(page != null ? page.getPageable() : Pageable.unpaged());
+        }
+        Map<Long, String> emails = fetchCandidateEmails(page.getContent());
+        return page.map(app -> toResponse(app, emails));
+    }
+
+    private ApplicationResponse toSingleResponse(Application application) {
+        if (application == null) {
+            return null;
+        }
+        String email = null;
+        if (application.getCv() != null && application.getCv().getCandidate() != null) {
+            Long accountId = application.getCv().getCandidate().getAccountId();
+            if (accountId != null) {
+                email = accountRepository.findById(accountId)
+                        .map(Account::getEmail)
+                        .orElse(null);
+            }
+        }
+        return ApplicationResponse.fromEntity(application, email);
     }
 
     private String normalize(String str) {

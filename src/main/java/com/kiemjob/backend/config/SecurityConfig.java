@@ -122,6 +122,7 @@ public class SecurityConfig {
                                 "/api/auth/register",
                                 "/api/auth/register/**",
                                 "/api/auth/login",
+                                "/api/auth/google",
                                 "/api/auth/verify-email",
                                 "/api/auth/resend-otp",
                                 "/api/auth/forgot-password",
@@ -176,6 +177,15 @@ public class SecurityConfig {
                                 "/api/provinces/**",
                                 "/api/feature-packages"
                         ).permitAll()
+
+                        // GET công khai: Gợi ý việc làm và gợi ý tìm kiếm
+                        .requestMatchers(
+                                HttpMethod.GET,
+                                "/api/recommendations/**",
+                                "/api/search-suggestions",
+                                "/api/search-suggestions/autocomplete"
+                        ).permitAll()
+
 
                         // Callback VNPay (có kiểm tra chữ ký checksum)
                         .requestMatchers(

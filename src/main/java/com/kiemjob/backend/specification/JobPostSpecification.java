@@ -33,12 +33,21 @@ public class JobPostSpecification {
         return (Root<JobPost> root, CriteriaQuery<?> query, CriteriaBuilder cb) -> {
             List<Predicate> predicates = new ArrayList<>();
 
-            // 1. Phân quyền và trạng thái tin (status & applicationDeadline)
+            // 1. Phân quyền và trạng thái tin (status, moderationStatus, applicationDeadline & paidUntil)
             if (!isAdmin && !isOwnerRecruiter) {
                 predicates.add(cb.equal(root.get("status"), "open"));
+                predicates.add(cb.equal(root.get("moderationStatus"), "APPROVED"));
                 predicates.add(cb.or(
                         cb.isNull(root.get("applicationDeadline")),
                         cb.greaterThanOrEqualTo(root.get("applicationDeadline"), LocalDate.now())
+                ));
+                predicates.add(cb.or(
+                        cb.equal(root.get("postingType"), "FREE"),
+                        cb.and(
+                                cb.equal(root.get("postingType"), "PAID"),
+                                cb.isNotNull(root.get("paidUntil")),
+                                cb.greaterThanOrEqualTo(root.get("paidUntil"), LocalDateTime.now())
+                        )
                 ));
             } else {
                 if (status != null && !status.isBlank()) {

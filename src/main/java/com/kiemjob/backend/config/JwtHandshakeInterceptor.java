@@ -16,6 +16,7 @@ import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @Component
@@ -64,12 +65,12 @@ public class JwtHandshakeInterceptor implements HandshakeInterceptor {
 
             if (email == null || email.isBlank()
                     || role == null
-                    || !List.of("candidate", "recruiter", "admin").contains(role)) {
+                    || !List.of("candidate", "recruiter", "admin").contains(role.trim().toLowerCase(Locale.ROOT))) {
                 return false;
             }
 
-            attributes.put("wsEmail", email);
-            attributes.put("wsRole", role);
+            attributes.put("wsEmail", email.trim().toLowerCase(Locale.ROOT));
+            attributes.put("wsRole", role.trim().toLowerCase(Locale.ROOT));
 
             return true;
 

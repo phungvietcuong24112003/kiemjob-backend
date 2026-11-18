@@ -35,6 +35,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     private static final int MAX_REQUESTS_PER_MINUTE = 15;
     private static final Set<String> RATE_LIMITED_PATHS = Set.of(
             "/api/auth/login",
+            "/api/auth/google",
             "/api/auth/register",
             "/api/auth/register/candidate",
             "/api/auth/register/recruiter",

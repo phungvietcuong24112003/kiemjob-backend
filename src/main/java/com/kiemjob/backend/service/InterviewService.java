@@ -7,6 +7,7 @@ import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.entity.Interview;
 import com.kiemjob.backend.entity.JobPost;
+import com.kiemjob.backend.entity.NotificationType;
 import com.kiemjob.backend.entity.Recruiter;
 import com.kiemjob.backend.repository.AccountRepository;
 import com.kiemjob.backend.repository.ApplicationRepository;
@@ -37,6 +38,7 @@ public class InterviewService {
     private final AccountRepository accountRepository;
     private final CurrentUserService currentUserService;
     private final EmailService emailService;
+    private final NotificationService notificationService;
 
     // ─── Tạo lịch phỏng vấn ───
 
@@ -85,6 +87,22 @@ public class InterviewService {
 
         // Gửi email cho ứng viên MỖI LẦN tạo lịch mới (nội dung có giờ hẹn và ghi chú nơi gặp)
         sendInterviewNotification(application, saved.getScheduledAt(), saved.getNote());
+
+        if (application.getCv() != null && application.getCv().getCandidate() != null
+                && application.getCv().getCandidate().getAccountId() != null) {
+            try {
+                String jobTitle = application.getJobPost() != null ? application.getJobPost().getTitle() : "vị trí ứng tuyển";
+                notificationService.createNotification(
+                        application.getCv().getCandidate().getAccountId(),
+                        "Lời mời phỏng vấn mới",
+                        "Bạn nhận được lời mời phỏng vấn cho vị trí \"" + jobTitle + "\" vào lúc " + saved.getScheduledAt(),
+                        NotificationType.INTERVIEW,
+                        application.getId()
+                );
+            } catch (Exception ex) {
+                log.warn("Không thể tạo thông báo phỏng vấn cho ứng viên: {}", ex.getMessage());
+            }
+        }
 
         return toResponse(saved);
     }
@@ -148,7 +166,26 @@ public class InterviewService {
         interview.setScheduledAt(request.scheduledAt());
         interview.setNote(request.note());
 
-        return toResponse(interviewRepository.save(interview));
+        Interview saved = interviewRepository.save(interview);
+
+        Application app = interview.getApplication();
+        if (app != null && app.getCv() != null && app.getCv().getCandidate() != null
+                && app.getCv().getCandidate().getAccountId() != null) {
+            try {
+                String jobTitle = app.getJobPost() != null ? app.getJobPost().getTitle() : "vị trí ứng tuyển";
+                notificationService.createNotification(
+                        app.getCv().getCandidate().getAccountId(),
+                        "Lịch phỏng vấn được cập nhật",
+                        "Lịch phỏng vấn cho vị trí \"" + jobTitle + "\" đã được dời sang lúc " + saved.getScheduledAt(),
+                        NotificationType.INTERVIEW,
+                        app.getId()
+                );
+            } catch (Exception ex) {
+                log.warn("Không thể tạo thông báo cập nhật lịch phỏng vấn cho ứng viên: {}", ex.getMessage());
+            }
+        }
+
+        return toResponse(saved);
     }
 
     // ─── Xóa lịch phỏng vấn ───

@@ -1,5 +1,6 @@
 package com.kiemjob.backend.dto.application;
 
+import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.repository.AccountRepository;
@@ -37,10 +38,14 @@ public class ApplicationResponse {
     private LocalDateTime appliedAt;
 
     public static ApplicationResponse fromEntity(Application entity) {
-        return fromEntity(entity, null);
+        return fromEntity(entity, (String) null);
     }
 
-    public static ApplicationResponse fromEntity(Application entity, AccountRepository accountRepository) {
+    public static ApplicationResponse fromEntity(Application entity, String candidateEmail) {
+        if (entity == null) {
+            return null;
+        }
+
         ApplicationResponse response = new ApplicationResponse();
 
         response.setId(entity.getId());
@@ -73,18 +78,28 @@ public class ApplicationResponse {
                 response.setCandidatePhone(candidate.getPhone());
                 response.setCandidateHeadline(candidate.getHeadline());
                 response.setCandidateAddress(candidate.getAddressDetail());
-
-                if (candidate.getAccountId() != null && accountRepository != null) {
-                    accountRepository.findById(candidate.getAccountId())
-                            .ifPresent(account -> response.setCandidateEmail(account.getEmail()));
-                }
             }
         }
 
+        response.setCandidateEmail(candidateEmail);
         response.setCoverLatter(entity.getCoverLatter());
         response.setStatus(entity.getStatus());
         response.setAppliedAt(entity.getAppliedAt());
 
         return response;
+    }
+
+    @Deprecated
+    public static ApplicationResponse fromEntity(Application entity, AccountRepository accountRepository) {
+        String email = null;
+        if (entity != null && entity.getCv() != null && entity.getCv().getCandidate() != null && accountRepository != null) {
+            Long accountId = entity.getCv().getCandidate().getAccountId();
+            if (accountId != null) {
+                email = accountRepository.findById(accountId)
+                        .map(Account::getEmail)
+                        .orElse(null);
+            }
+        }
+        return fromEntity(entity, email);
     }
 }

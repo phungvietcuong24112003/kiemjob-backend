@@ -20,16 +20,13 @@ public class FileUploadController {
 
     private final FileStorageService fileStorageService;
     private final String bucket;
-    private final String region;
 
     public FileUploadController(
             FileStorageService fileStorageService,
-            @org.springframework.beans.factory.annotation.Value("${aws.s3.bucket}") String bucket,
-            @org.springframework.beans.factory.annotation.Value("${aws.s3.region}") String region
+            @org.springframework.beans.factory.annotation.Value("${aws.s3.bucket:kiemjob-media-2026-abc123}") String bucket
     ) {
         this.fileStorageService = fileStorageService;
         this.bucket = bucket;
-        this.region = region;
     }
 
     @PostMapping(
@@ -41,14 +38,14 @@ public class FileUploadController {
             @RequestParam("file") MultipartFile file
     ) {
         String objectKey = fileStorageService.uploadImage(file);
-        String url = String.format("https://%s.s3.%s.amazonaws.com/%s", bucket, region, objectKey);
+        String url = fileStorageService.getFileUrl(objectKey);
 
         return ResponseEntity.status(HttpStatus.CREATED).body(
                 Map.of(
                         "message", "Tải ảnh lên thành công",
                         "objectKey", objectKey,
-                        "bucket", bucket,
-                        "url", url
+                        "bucket", bucket != null ? bucket : "local",
+                        "url", url != null ? url : ""
                 )
         );
     }

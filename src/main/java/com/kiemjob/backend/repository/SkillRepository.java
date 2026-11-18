@@ -20,4 +20,12 @@ public interface SkillRepository extends JpaRepository<Skill, Long> {
     boolean existsByCategory_IdAndNameIgnoreCaseAndIdNot(
     Long categoryId, String name, Long id
 );
+
+    @org.springframework.data.jpa.repository.Query(value = """
+        SELECT name FROM skill
+        WHERE LOWER(name) LIKE LOWER(CONCAT('%', :query, '%'))
+        LIMIT :limit
+        """, nativeQuery = true)
+    List<String> findNamesMatching(@org.springframework.data.repository.query.Param("query") String query,
+                                  @org.springframework.data.repository.query.Param("limit") int limit);
 }

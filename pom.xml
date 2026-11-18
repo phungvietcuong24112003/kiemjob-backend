@@ -158,6 +158,13 @@
 			<artifactId>pdfbox</artifactId>
 			<version>3.0.4</version>
 		</dependency>
+
+		<!-- Jsoup for HTML Sanitization (Stored XSS prevention) -->
+		<dependency>
+			<groupId>org.jsoup</groupId>
+			<artifactId>jsoup</artifactId>
+			<version>1.18.3</version>
+		</dependency>
 	</dependencies>
 
 	<build>

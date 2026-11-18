@@ -1,9 +1,23 @@
 package com.kiemjob.backend.service;
 
 import com.kiemjob.backend.config.VNPayConfig;
-import lombok.RequiredArgsConstructor;
+import com.kiemjob.backend.entity.FeaturedOrder;
+import com.kiemjob.backend.entity.JobPost;
+import com.kiemjob.backend.entity.NotificationType;
+import com.kiemjob.backend.entity.PaymentTransaction;
+import com.kiemjob.backend.entity.Recruiter;
+import com.kiemjob.backend.repository.FeaturedOrderRepository;
+import com.kiemjob.backend.repository.JobPostRepository;
+import com.kiemjob.backend.repository.PaymentTransactionRepository;
+import com.kiemjob.backend.security.CurrentUserService;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -13,17 +27,43 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
+@Slf4j
 @Service
 public class VnPayService {
 
     private final VNPayConfig vnPayConfig;
+    private final FeaturedOrderRepository orderRepository;
+    private final PaymentTransactionRepository paymentRepository;
+    private final JobPostRepository jobPostRepository;
+    private final CompanyService companyService;
+    private final NotificationService notificationService;
+    private final CurrentUserService currentUserService;
 
-    public VnPayService() {
-        this.vnPayConfig = null;
+    @Autowired
+    public VnPayService(
+            VNPayConfig vnPayConfig,
+            FeaturedOrderRepository orderRepository,
+            PaymentTransactionRepository paymentRepository,
+            JobPostRepository jobPostRepository,
+            CompanyService companyService,
+            NotificationService notificationService,
+            CurrentUserService currentUserService
+    ) {
+        this.vnPayConfig = vnPayConfig;
+        this.orderRepository = orderRepository;
+        this.paymentRepository = paymentRepository;
+        this.jobPostRepository = jobPostRepository;
+        this.companyService = companyService;
+        this.notificationService = notificationService;
+        this.currentUserService = currentUserService;
     }
 
     public VnPayService(VNPayConfig vnPayConfig) {
-        this.vnPayConfig = vnPayConfig;
+        this(vnPayConfig, null, null, null, null, null, null);
+    }
+
+    public VnPayService() {
+        this(null, null, null, null, null, null, null);
     }
 
     @Value("${vnpay.tmn-code:RPG3R6C5}")
@@ -63,27 +103,25 @@ public class VnPayService {
 
     /**
      * Tạo URL thanh toán VNPAY tuân thủ chuẩn VNPAY 2.1.0
-     *
-     * @param orderId     mã đơn hàng nội bộ
-     * @param amount      số tiền (VND)
-     * @param orderInfo   mô tả đơn hàng
-     * @param ipAddress   IP client
-     * @return URL thanh toán VNPAY đầy đủ
      */
     public String createPaymentUrl(Long orderId, Long amount, String orderInfo, String ipAddress) {
-        // Chuẩn hóa IP
+        String txnRef = orderId + "_" + System.currentTimeMillis();
+        String info = (orderInfo != null && !orderInfo.isBlank()) ? orderInfo : "Thanh toan don hang " + orderId;
+        return createCustomPaymentUrl(txnRef, amount, info, ipAddress);
+    }
+
+    /**
+     * Tạo URL thanh toán VNPAY với txnRef tùy biến (dùng cho JobPostingOrder, v.v.)
+     */
+    public String createCustomPaymentUrl(String txnRef, Long amount, String orderInfo, String ipAddress) {
         String clientIp = ipAddress;
         if (clientIp == null || clientIp.isBlank() || clientIp.contains(":") || "0:0:0:0:0:0:0:1".equals(clientIp)) {
             clientIp = "127.0.0.1";
         }
 
-        // Tạo mã giao dịch duy nhất cho mỗi lần gọi để tránh lỗi "Mã GD đã tồn tại" trong Sandbox
-        String txnRef = orderId + "_" + System.currentTimeMillis();
-
-        // Chuẩn hóa orderInfo (loại bỏ ký tự đặc biệt có thể gây xung đột URL)
         String cleanOrderInfo = (orderInfo != null && !orderInfo.isBlank())
                 ? orderInfo.replaceAll("[^a-zA-Z0-9\\s_-]", " ").trim().replaceAll("\\s+", " ")
-                : "Thanh toan don hang " + orderId;
+                : "Thanh toan don hang " + txnRef;
 
         Map<String, String> vnpParams = new TreeMap<>();
         vnpParams.put("vnp_Version", "2.1.0");
@@ -132,9 +170,6 @@ public class VnPayService {
 
     /**
      * Xác minh chữ ký từ VNPAY callback (IPN / Return URL)
-     *
-     * @param params tất cả tham số từ VNPAY
-     * @return true nếu chữ ký hợp lệ
      */
     public boolean verifySignature(Map<String, String> params) {
         String receivedHash = params.get("vnp_SecureHash");
@@ -184,6 +219,215 @@ public class VnPayService {
             return sb.toString();
         } catch (Exception e) {
             throw new RuntimeException("Lỗi tạo chữ ký HMAC-SHA512", e);
+        }
+    }
+
+    /**
+     * Khởi tạo giao dịch thanh toán cho FeaturedOrder
+     */
+    @Transactional
+    public Map<String, Object> createPaymentForFeaturedOrder(Long orderId, String clientIp) {
+        FeaturedOrder order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Không tìm thấy đơn hàng #" + orderId));
+
+        Recruiter recruiter = currentUserService.requireRecruiter();
+        if (order.getRecruiter() == null || !order.getRecruiter().getId().equals(recruiter.getId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Bạn không có quyền thanh toán đơn hàng này");
+        }
+
+        if (!"pending".equals(order.getStatus())) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT, "Đơn hàng không ở trạng thái chờ thanh toán");
+        }
+
+        PaymentTransaction payment = paymentRepository
+                .findAllByOrder_IdOrderByCreatedAtDesc(orderId)
+                .stream()
+                .filter(p -> "pending".equals(p.getStatus()) && "vnpay".equalsIgnoreCase(p.getProvider()))
+                .findFirst()
+                .orElseGet(() -> {
+                    PaymentTransaction p = new PaymentTransaction();
+                    p.setOrder(order);
+                    p.setProvider("vnpay");
+                    p.setProviderOrderRef("KJ-" + orderId + "-" + UUID.randomUUID().toString().substring(0, 8));
+                    p.setProviderRequestId(UUID.randomUUID().toString());
+                    p.setIdempotencyKey("vnpay_" + orderId + "_" + System.currentTimeMillis());
+                    p.setRequestHash("orderId=" + orderId + "&provider=vnpay");
+                    p.setAmount(order.getAmount());
+                    p.setCurrency("VND");
+                    p.setStatus("pending");
+                    return paymentRepository.save(p);
+                });
+
+        String planName = order.getPlan() != null ? order.getPlan().getName() : "Goi noi bat";
+        String orderInfo = "Thanh toan " + planName + " Don hang " + orderId;
+
+        String paymentUrl = createPaymentUrl(orderId, order.getAmount(), orderInfo, clientIp);
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("paymentUrl", paymentUrl);
+        response.put("orderId", orderId);
+        response.put("transactionId", payment.getId());
+        response.put("amount", order.getAmount());
+        response.put("provider", "vnpay");
+
+        return response;
+    }
+
+    /**
+     * Xử lý IPN từ VNPAY cho đơn hàng FeaturedOrder
+     */
+    @Transactional
+    public ResponseEntity<Map<String, String>> processFeaturedOrderIpn(Map<String, String> params) {
+        Map<String, String> result = new HashMap<>();
+        String txnRef = params.get("vnp_TxnRef");
+        String responseCode = params.get("vnp_ResponseCode");
+        String transactionNo = params.get("vnp_TransactionNo");
+
+        Long orderId = parseOrderIdFromTxnRef(txnRef);
+
+        if (orderId == null) {
+            result.put("RspCode", "01");
+            result.put("Message", "Order not Found");
+            return ResponseEntity.ok(result);
+        }
+
+        FeaturedOrder order = orderRepository.findById(orderId).orElse(null);
+        if (order == null) {
+            result.put("RspCode", "01");
+            result.put("Message", "Order not Found");
+            return ResponseEntity.ok(result);
+        }
+
+        // 1. Kiểm tra số tiền thanh toán (vnp_Amount đơn vị là VND * 100 theo chuẩn VNPAY)
+        String amountStr = params.get("vnp_Amount");
+        long expectedAmountVnp = (order.getAmount() != null ? order.getAmount() : 0L) * 100L;
+        if (amountStr == null || !amountStr.matches("\\d+")) {
+            result.put("RspCode", "04");
+            result.put("Message", "Invalid Amount");
+            return ResponseEntity.ok(result);
+        }
+
+        long receivedAmount = Long.parseLong(amountStr);
+        if (receivedAmount != expectedAmountVnp) {
+            log.warn("VNPAY IPN amount mismatch for order #{}: expected={}, received={}",
+                    orderId, expectedAmountVnp, receivedAmount);
+            result.put("RspCode", "04");
+            result.put("Message", "Invalid Amount");
+            return ResponseEntity.ok(result);
+        }
+
+        // 2. Tính Idempotency: Kiểm tra xem đơn hàng đã được xác nhận hoàn tất trước đó chưa
+        if ("paid".equalsIgnoreCase(order.getStatus()) || "failed".equalsIgnoreCase(order.getStatus())) {
+            result.put("RspCode", "02");
+            result.put("Message", "Order already confirmed");
+            return ResponseEntity.ok(result);
+        }
+
+        if ("00".equals(responseCode)) {
+            updateOrderAndPaymentStatus(orderId, transactionNo, "paid", responseCode, "Thanh toán thành công qua VNPAY");
+        } else {
+            updateOrderAndPaymentStatus(orderId, transactionNo, "failed", responseCode, "Giao dịch thất bại");
+        }
+
+        result.put("RspCode", "00");
+        result.put("Message", "Confirm Success");
+        return ResponseEntity.ok(result);
+    }
+
+    public Long parseOrderIdFromTxnRef(String txnRef) {
+        if (txnRef == null || txnRef.isBlank()) return null;
+        try {
+            if (txnRef.contains("_")) {
+                return Long.parseLong(txnRef.split("_")[0]);
+            }
+            return Long.parseLong(txnRef);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private void updateOrderAndPaymentStatus(Long orderId, String transactionNo, String status, String code, String message) {
+        FeaturedOrder order = orderRepository.findById(orderId).orElse(null);
+        if (order == null) return;
+
+        LocalDateTime now = LocalDateTime.now();
+
+        if ("paid".equals(status)) {
+            boolean wasAlreadyPaid = "paid".equals(order.getStatus());
+            order.setStatus("paid");
+            order.setPaidAt(now);
+            orderRepository.save(order);
+
+            // Cập nhật total_spending và membership_tier cho doanh nghiệp nếu đơn hàng thanh toán thành công
+            if (!wasAlreadyPaid && order.getAmount() != null && order.getAmount() > 0) {
+                Long companyId = null;
+                if (order.getJob() != null && order.getJob().getCompany() != null) {
+                    companyId = order.getJob().getCompany().getId();
+                } else if (order.getRecruiter() != null && order.getRecruiter().getCompanyId() != null) {
+                    companyId = order.getRecruiter().getCompanyId();
+                }
+
+                if (companyId != null) {
+                    try {
+                        companyService.recordCompanySpending(companyId, order.getAmount());
+                        log.info("Updated total spending (+{} VND) for company #{}", order.getAmount(), companyId);
+                    } catch (Exception e) {
+                        log.error("Failed to update company spending for order #{}, company #{}: {}", orderId, companyId, e.getMessage());
+                    }
+                }
+
+                if (order.getRecruiter() != null && order.getRecruiter().getAccountId() != null) {
+                    try {
+                        String planName = order.getPlan() != null ? order.getPlan().getName() : "Gói dịch vụ";
+                        notificationService.createNotification(
+                                order.getRecruiter().getAccountId(),
+                                "Thanh toán đơn hàng thành công",
+                                "Đơn hàng #" + orderId + " (" + planName + ") đã được thanh toán thành công.",
+                                NotificationType.PAYMENT,
+                                order.getId()
+                        );
+                    } catch (Exception ex) {
+                        log.warn("Không thể tạo thông báo thanh toán cho recruiter: {}", ex.getMessage());
+                    }
+                }
+            }
+
+            // Tự động kích hoạt trạng thái nổi bật cho tin tuyển dụng
+            if (order.getJob() != null && order.getPlan() != null) {
+                JobPost job = order.getJob();
+                int durationDays = order.getPlan().getDurationDays() != null ? order.getPlan().getDurationDays() : 1;
+                LocalDateTime currentUntil = job.getFeaturedUntil();
+                LocalDateTime newUntil = (currentUntil != null && currentUntil.isAfter(now))
+                        ? currentUntil.plusDays(durationDays)
+                        : now.plusDays(durationDays);
+                job.setIsFeatured(true);
+                job.setFeaturedUntil(newUntil);
+                job.setFeaturedReminderSent(false);
+                jobPostRepository.save(job);
+                log.info("Activated featured status for job #{} until {}", job.getId(), newUntil);
+            }
+        } else if ("failed".equals(status)) {
+            order.setStatus("failed");
+            orderRepository.save(order);
+        }
+
+        var payments = paymentRepository.findAllByOrder_IdOrderByCreatedAtDesc(orderId);
+        if (!payments.isEmpty()) {
+            PaymentTransaction payment = payments.get(0);
+            if (transactionNo != null) {
+                payment.setProviderTxnId(transactionNo);
+            }
+            if ("paid".equals(status) || "success".equals(status)) {
+                payment.setStatus("success");
+                payment.setCompletedAt(now);
+            } else {
+                payment.setStatus("failed");
+                payment.setFailureCode(code);
+                payment.setFailureMessage(message);
+            }
+            paymentRepository.save(payment);
         }
     }
 }

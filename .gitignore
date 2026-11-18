@@ -36,4 +36,11 @@ build/
 .env
 .env.*
 !.env.example
+application-local.properties
+**/application-local.properties
+
+### Uploads & Local Files ###
+uploads/
+**/uploads/
+
 

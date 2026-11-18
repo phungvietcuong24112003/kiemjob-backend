@@ -8,6 +8,7 @@ import com.kiemjob.backend.repository.CvPdfFileRepository;
 import com.kiemjob.backend.repository.CvRepository;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
@@ -20,17 +21,22 @@ import org.springframework.web.server.ResponseStatusException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class CvPdfService {
@@ -46,13 +52,24 @@ public class CvPdfService {
         @Value("${aws.s3.bucket:${app.aws.s3.bucket:kiemjob-media-2026-abc123}}")
         private String bucketName;
 
+        @Value("${aws.s3.access-key:}")
+        private String accessKey;
+
+        @Value("${aws.s3.secret-key:}")
+        private String secretKey;
+
+        @Value("${app.upload.dir:uploads}")
+        private String uploadDir;
+
+        public boolean isLocalMode() {
+                return accessKey == null || accessKey.isBlank()
+                                || secretKey == null || secretKey.isBlank();
+        }
+
         @Transactional
         public CvPdfUploadResponse upload(Long cvId, MultipartFile file) {
 
                 validatePdf(file);
-
-                // Quyền truy cập đã được kiểm tra tại CvPdfController
-                // thông qua CvOwnershipService.checkCvWriteAccess().
 
                 int nextVersion = repository
                                 .findTopByCvIdOrderByVersionNoDesc(cvId)
@@ -64,23 +81,37 @@ public class CvPdfService {
 
                 String fileName = sanitizeFileName(file.getOriginalFilename());
 
-                try {
-                        PutObjectRequest request = PutObjectRequest.builder()
-                                        .bucket(bucketName)
-                                        .key(objectKey)
-                                        .contentType("application/pdf")
-                                        .build();
+                if (isLocalMode()) {
+                        try {
+                                Path targetPath = Paths.get(uploadDir, objectKey);
+                                Files.createDirectories(targetPath.getParent());
+                                Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
+                                log.info("Saved CV PDF locally at {}", targetPath.toAbsolutePath());
+                        } catch (IOException e) {
+                                log.error("Lỗi khi lưu file PDF vào hệ thống cục bộ: ", e);
+                                throw new ResponseStatusException(
+                                                HttpStatus.INTERNAL_SERVER_ERROR,
+                                                "Không thể lưu file PDF vào hệ thống lưu trữ cục bộ");
+                        }
+                } else {
+                        try {
+                                PutObjectRequest request = PutObjectRequest.builder()
+                                                .bucket(bucketName)
+                                                .key(objectKey)
+                                                .contentType("application/pdf")
+                                                .build();
 
-                        s3Client.putObject(
-                                        request,
-                                        RequestBody.fromInputStream(
-                                                        file.getInputStream(),
-                                                        file.getSize()));
+                                s3Client.putObject(
+                                                request,
+                                                RequestBody.fromInputStream(
+                                                                file.getInputStream(),
+                                                                file.getSize()));
 
-                } catch (IOException e) {
-                        throw new ResponseStatusException(
-                                        HttpStatus.INTERNAL_SERVER_ERROR,
-                                        "Không thể đọc file PDF");
+                        } catch (IOException e) {
+                                throw new ResponseStatusException(
+                                                HttpStatus.INTERNAL_SERVER_ERROR,
+                                                "Không thể đọc file PDF");
+                        }
                 }
 
                 try {
@@ -94,7 +125,7 @@ public class CvPdfService {
                         CvPdfFile entity = CvPdfFile.builder()
                                         .cvId(cvId)
                                         .fileName(fileName)
-                                        .bucketName(bucketName)
+                                        .bucketName(isLocalMode() ? "local" : bucketName)
                                         .objectKey(objectKey)
                                         .fileSizeBytes(file.getSize())
                                         .versionNo(nextVersion)
@@ -103,7 +134,7 @@ public class CvPdfService {
 
                         CvPdfFile saved = repository.saveAndFlush(entity);
 
-                        // Nếu CV đang ở chế độ công khai (is_public = true), phát sự kiện tự động phân tích lại file PDF mới
+                        // Nếu CV đang ở chế độ công khai, phát sự kiện tự động phân tích
                         cvRepository.findById(cvId).ifPresent(cv -> {
                                 if (Boolean.TRUE.equals(cv.getIsPublic())) {
                                         eventPublisher.publishEvent(new CvAnalysisRequestedEvent(cvId, "UPLOAD_PDF"));
@@ -116,13 +147,17 @@ public class CvPdfService {
                                         .build();
 
                 } catch (RuntimeException e) {
-                        // Nếu ghi DB thất bại, tránh để lại object không được quản lý.
+                        // Nếu ghi DB thất bại, dọn dẹp file tránh rác
                         try {
-                                s3Client.deleteObject(DeleteObjectRequest.builder()
-                                                .bucket(bucketName)
-                                                .key(objectKey)
-                                                .build());
-                        } catch (RuntimeException cleanupError) {
+                                if (isLocalMode()) {
+                                        Files.deleteIfExists(Paths.get(uploadDir, objectKey));
+                                } else {
+                                        s3Client.deleteObject(DeleteObjectRequest.builder()
+                                                        .bucket(bucketName)
+                                                        .key(objectKey)
+                                                        .build());
+                                }
+                        } catch (Exception cleanupError) {
                                 e.addSuppressed(cleanupError);
                         }
                         throw e;
@@ -164,11 +199,20 @@ public class CvPdfService {
                                                 HttpStatus.NOT_FOUND,
                                                 "Không tìm thấy file PDF"));
 
-                // Xóa object S3 trước, chỉ xóa metadata khi thao tác thành công.
-                s3Client.deleteObject(DeleteObjectRequest.builder()
-                                .bucket(pdf.getBucketName())
-                                .key(pdf.getObjectKey())
-                                .build());
+                if (isLocalMode() || "local".equalsIgnoreCase(pdf.getBucketName())) {
+                        try {
+                                Files.deleteIfExists(Paths.get(uploadDir, pdf.getObjectKey()));
+                        } catch (IOException ignored) {}
+                } else {
+                        try {
+                                s3Client.deleteObject(DeleteObjectRequest.builder()
+                                                .bucket(pdf.getBucketName())
+                                                .key(pdf.getObjectKey())
+                                                .build());
+                        } catch (Exception ex) {
+                                log.warn("Không thể xóa file PDF trên S3: {}", ex.getMessage());
+                        }
+                }
 
                 repository.delete(pdf);
         }
@@ -196,14 +240,12 @@ public class CvPdfService {
                 }
 
                 try (var inputStream = file.getInputStream()) {
-                        // Đọc tối đa 1024 byte đầu tiên.
                         byte[] header = inputStream.readNBytes(1024);
 
                         String content = new String(
                                         header,
                                         java.nio.charset.StandardCharsets.ISO_8859_1);
 
-                        // Chữ ký PDF phải xuất hiện gần đầu file.
                         if (!content.contains("%PDF-")) {
                                 throw new ResponseStatusException(
                                                 HttpStatus.BAD_REQUEST,
@@ -228,6 +270,10 @@ public class CvPdfService {
         }
 
         private String createDownloadUrl(CvPdfFile pdf) {
+                if (isLocalMode() || "local".equalsIgnoreCase(pdf.getBucketName())) {
+                        return "/api/uploads/" + pdf.getObjectKey();
+                }
+
                 GetObjectRequest getRequest = GetObjectRequest.builder()
                                 .bucket(pdf.getBucketName())
                                 .key(pdf.getObjectKey())

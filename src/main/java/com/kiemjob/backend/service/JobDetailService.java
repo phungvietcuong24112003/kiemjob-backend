@@ -7,6 +7,7 @@ import com.kiemjob.backend.entity.JobPost;
 import com.kiemjob.backend.repository.JobDetailRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
 import com.kiemjob.backend.security.CurrentUserService;
+import com.kiemjob.backend.util.HtmlSanitizerUtil;
 
 import lombok.RequiredArgsConstructor;
 
@@ -123,9 +124,6 @@ public class JobDetailService {
     }
 
     private String normalizeContent(String content) {
-        if (content == null || content.isBlank()) {
-            return null;
-        }
-        return content.trim();
+        return HtmlSanitizerUtil.sanitize(content);
     }
 }

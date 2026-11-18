@@ -69,6 +69,12 @@ class JobPostServiceTest {
     private com.kiemjob.backend.repository.CandidateRepository candidateRepository;
     @Mock
     private com.kiemjob.backend.service.email.EmailService emailService;
+    @Mock
+    private com.kiemjob.backend.service.JobPostingQuotaService jobPostingQuotaService;
+    @Mock
+    private com.kiemjob.backend.repository.JobPostingOrderRepository jobPostingOrderRepository;
+    @Mock
+    private com.kiemjob.backend.service.JobPostingOrderService jobPostingOrderService;
 
     private com.kiemjob.backend.security.CurrentUserService currentUserService;
     private JobPostService jobPostService;
@@ -98,7 +104,10 @@ class JobPostServiceTest {
                 jobAddressService,
                 jobModerationRepository,
                 currentUserService,
-                emailService
+                emailService,
+                jobPostingQuotaService,
+                jobPostingOrderRepository,
+                jobPostingOrderService
         );
 
         testCompany = new Company();
@@ -321,7 +330,9 @@ class JobPostServiceTest {
         existing.setCompany(testCompany);
         existing.setStatus("draft");
 
-        when(jobPostRepository.findById(50L)).thenReturn(Optional.of(existing));
+        when(jobPostRepository.findCompanyIdByJobId(50L)).thenReturn(Optional.of(10L));
+        when(companyRepository.findByIdWithLock(10L)).thenReturn(Optional.of(testCompany));
+        when(jobPostRepository.findByIdWithLock(50L)).thenReturn(Optional.of(existing));
 
         ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
                 jobPostService.updateStatus(50L, "open"));
@@ -344,7 +355,10 @@ class JobPostServiceTest {
         existing.setCompany(testCompany);
         existing.setStatus("draft");
 
-        when(jobPostRepository.findById(50L)).thenReturn(Optional.of(existing));
+        when(jobPostRepository.findCompanyIdByJobId(50L)).thenReturn(Optional.of(10L));
+        when(companyRepository.findByIdWithLock(10L)).thenReturn(Optional.of(testCompany));
+        when(jobPostRepository.findByIdWithLock(50L)).thenReturn(Optional.of(existing));
+        when(jobPostRepository.saveAndFlush(any(JobPost.class))).thenAnswer(i -> i.getArgument(0));
 
         JobPostResponse response = jobPostService.updateStatus(50L, "open");
 
@@ -587,5 +601,63 @@ class JobPostServiceTest {
 
         assertNotNull(response);
         assertEquals("draft", response.getStatus());
+    }
+
+    @Test
+    void create_withPastApplicationDeadline_shouldThrowBadRequest() {
+        var adminAuth = new UsernamePasswordAuthenticationToken(
+                "admin@example.com",
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+        );
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+
+        JobPostRequest req = new JobPostRequest();
+        req.setCompanyId(1L);
+        req.setPostedById(10L);
+        req.setCategoryId(2L);
+        req.setTitle("Java Dev");
+        req.setApplicationDeadline(LocalDate.now().minusDays(1)); // Quá khứ
+
+        when(jobsCategoryRepository.findById(2L)).thenReturn(Optional.of(testCategory));
+        when(companyRepository.findById(1L)).thenReturn(Optional.of(testCompany));
+        when(recruiterRepository.findById(10L)).thenReturn(Optional.of(testRecruiter));
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () -> jobPostService.create(req));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("không được ở trong quá khứ"));
+    }
+
+    @Test
+    void create_paidJob_withoutDeadline_shouldAutoDefaultDeadline() {
+        var adminAuth = new UsernamePasswordAuthenticationToken(
+                "admin@example.com",
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+        );
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+
+        JobPostRequest req = new JobPostRequest();
+        req.setCompanyId(1L);
+        req.setPostedById(10L);
+        req.setCategoryId(2L);
+        req.setTitle("Senior Java Dev Paid");
+        req.setPostingType("PAID");
+        req.setDurationDays(30);
+        req.setApplicationDeadline(null); // Không truyền deadline
+
+        when(jobsCategoryRepository.findById(2L)).thenReturn(Optional.of(testCategory));
+        when(companyRepository.findById(1L)).thenReturn(Optional.of(testCompany));
+        when(recruiterRepository.findById(10L)).thenReturn(Optional.of(testRecruiter));
+        when(jobPostRepository.saveAndFlush(any(JobPost.class))).thenAnswer(invocation -> {
+            JobPost post = invocation.getArgument(0);
+            post.setId(999L);
+            return post;
+        });
+
+        JobPostResponse resp = jobPostService.create(req);
+        assertNotNull(resp);
+        assertNotNull(resp.getApplicationDeadline());
+        assertEquals(LocalDate.now().plusDays(30), resp.getApplicationDeadline());
     }
 }

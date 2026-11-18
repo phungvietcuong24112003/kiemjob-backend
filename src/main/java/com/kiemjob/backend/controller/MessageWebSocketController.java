@@ -8,15 +8,20 @@ import com.kiemjob.backend.service.ConversationService;
 
 import jakarta.validation.Valid;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
 
 import java.security.Principal;
+import java.util.Locale;
 
 @Controller
 public class MessageWebSocketController {
+
+    private static final Logger log = LoggerFactory.getLogger(MessageWebSocketController.class);
 
     private final ConversationService conversationService;
     private final SimpMessagingTemplate messagingTemplate;
@@ -56,5 +61,22 @@ public class MessageWebSocketController {
                 "/topic/conversations/" + request.getConversationId(),
                 savedMessage
         );
+
+        // Xác định người nhận và gửi thông báo riêng đến /user/queue/messages
+        String recipientEmail = conversationService.getRecipientEmail(
+                request.getConversationId(),
+                principal.getName()
+        );
+
+        if (recipientEmail != null && !recipientEmail.equalsIgnoreCase(principal.getName())) {
+            String normalizedRecipient = recipientEmail.trim().toLowerCase(Locale.ROOT);
+            log.info("[WebSocket] Gửi thông báo tin nhắn từ {} tới {} qua /user/queue/messages (conversationId={})",
+                    principal.getName(), normalizedRecipient, request.getConversationId());
+            messagingTemplate.convertAndSendToUser(
+                    normalizedRecipient,
+                    "/queue/messages",
+                    savedMessage
+            );
+        }
     }
 }
