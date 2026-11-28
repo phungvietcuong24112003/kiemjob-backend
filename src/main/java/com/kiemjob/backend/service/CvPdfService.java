@@ -59,9 +59,11 @@ public class CvPdfService {
         @Value("${app.upload.dir:uploads}")
         private String uploadDir;
 
+        @Value("${app.storage.mode:local}")
+        private String storageMode;
+
         public boolean isLocalMode() {
-                return accessKey == null || accessKey.isBlank()
-                                || secretKey == null || secretKey.isBlank();
+                return !"s3".equalsIgnoreCase(storageMode != null ? storageMode.trim() : "local");
         }
 
         @Transactional

@@ -8,6 +8,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
@@ -71,7 +73,8 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
             JwtAuthenticationFilter jwtFilter,
-            RateLimitingFilter rateLimitingFilter
+            RateLimitingFilter rateLimitingFilter,
+            Environment environment
     ) throws Exception {
 
         http
@@ -205,8 +208,12 @@ public class SecurityConfig {
                                 "/ws/**"
                         ).permitAll()
 
-                        // Endpoints hỗ trợ kiểm thử môi trường phát triển (DEV)
-                        .requestMatchers("/api/dev/**").permitAll()
+                        // Endpoints hỗ trợ kiểm thử môi trường phát triển (chỉ bật ở dev/local/test)
+                        .requestMatchers("/api/dev/**").access((authentication, context) ->
+                                new org.springframework.security.authorization.AuthorizationDecision(
+                                        environment.acceptsProfiles(Profiles.of("dev", "local", "test"))
+                                )
+                        )
 
                         // Endpoint quản trị viên
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")

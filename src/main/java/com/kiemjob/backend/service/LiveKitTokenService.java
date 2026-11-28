@@ -17,18 +17,22 @@ public class LiveKitTokenService {
 
     private static final Logger log = LoggerFactory.getLogger(LiveKitTokenService.class);
 
-    @Value("${livekit.api-key:APIuML5TE6qzaSv}")
+    @Value("${livekit.api-key:}")
     private String apiKey;
 
-    @Value("${livekit.api-secret:nHqWSl3C5UI6oEhtN5gUA4OoN1vpu8QeueHQfXDSPPoB}")
+    @Value("${livekit.api-secret:}")
     private String apiSecret;
 
-    @Value("${livekit.url:wss://kiemjob-oh85l92d.livekit.cloud}")
+    @Value("${livekit.url:}")
     private String livekitUrl;
 
     @PostConstruct
     public void init() {
-        String maskedKey = (apiKey != null && apiKey.length() > 4) ? apiKey.substring(0, 4) + "***" : apiKey;
+        if (!isConfigured() || livekitUrl == null || livekitUrl.isBlank()) {
+            log.warn("[LiveKitTokenService] CẢNH BÁO: Chưa cấu hình đầy đủ LIVEKIT_URL, LIVEKIT_API_KEY hoặc LIVEKIT_API_SECRET. Tính năng Video Call sẽ không hoạt động.");
+            return;
+        }
+        String maskedKey = apiKey.length() > 4 ? apiKey.substring(0, 4) + "***" : "***";
         log.info("[LiveKitTokenService] Khởi tạo cấu hình: url={}, apiKey={}", livekitUrl, maskedKey);
     }
 
@@ -50,6 +54,9 @@ public class LiveKitTokenService {
      * @return JWT Token của LiveKit
      */
     public String createAccessToken(String roomName, String participantIdentity, String participantName) {
+        if (!isConfigured() || livekitUrl == null || livekitUrl.isBlank()) {
+            throw new IllegalStateException("Chưa cấu hình LiveKit (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)");
+        }
         if (roomName == null || roomName.isBlank()) {
             throw new IllegalArgumentException("roomName không được để trống");
         }

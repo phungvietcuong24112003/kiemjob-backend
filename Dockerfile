@@ -30,8 +30,9 @@ WORKDIR /app
 # Tạo non-root user và group để tuân thủ nguyên tắc Least Privilege
 RUN addgroup -S spring && adduser -S spring -G spring
 
-# Copy file jar từ builder stage
+# Copy file jar từ builder stage và chứng chỉ SSL AWS RDS
 COPY --from=builder --chown=spring:spring /workspace/app.jar app.jar
+COPY --chown=spring:spring certs/global-bundle.pem /app/certs/global-bundle.pem
 
 # Chạy dưới quyền non-root user
 USER spring:spring

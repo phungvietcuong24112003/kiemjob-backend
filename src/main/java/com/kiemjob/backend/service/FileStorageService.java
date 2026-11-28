@@ -42,6 +42,7 @@ public class FileStorageService {
     private final String accessKey;
     private final String secretKey;
     private final String uploadDir;
+    private final String storageMode;
 
     @Autowired
     public FileStorageService(
@@ -50,7 +51,8 @@ public class FileStorageService {
             @Value("${aws.s3.region:ap-southeast-2}") String region,
             @Value("${aws.s3.access-key:}") String accessKey,
             @Value("${aws.s3.secret-key:}") String secretKey,
-            @Value("${app.upload.dir:uploads}") String uploadDir
+            @Value("${app.upload.dir:uploads}") String uploadDir,
+            @Value("${app.storage.mode:local}") String storageMode
     ) {
         this.s3Client = s3Client;
         this.bucket = bucket;
@@ -58,11 +60,11 @@ public class FileStorageService {
         this.accessKey = accessKey;
         this.secretKey = secretKey;
         this.uploadDir = uploadDir;
+        this.storageMode = storageMode;
     }
 
     public boolean isLocalMode() {
-        return accessKey == null || accessKey.isBlank()
-                || secretKey == null || secretKey.isBlank();
+        return !"s3".equalsIgnoreCase(storageMode != null ? storageMode.trim() : "local");
     }
 
     public String getFileUrl(String objectKey) {
