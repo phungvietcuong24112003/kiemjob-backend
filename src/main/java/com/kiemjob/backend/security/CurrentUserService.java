@@ -2,12 +2,16 @@ package com.kiemjob.backend.security;
 
 import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.entity.Candidate;
+import com.kiemjob.backend.entity.Company;
 import com.kiemjob.backend.entity.JobPost;
 import com.kiemjob.backend.entity.Recruiter;
 import com.kiemjob.backend.repository.AccountRepository;
 import com.kiemjob.backend.repository.CandidateRepository;
+import com.kiemjob.backend.repository.CompanyRepository;
 import com.kiemjob.backend.repository.RecruiterRepository;
+import com.kiemjob.backend.service.CompanyService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -23,6 +27,9 @@ public class CurrentUserService {
     private final AccountRepository accountRepository;
     private final CandidateRepository candidateRepository;
     private final RecruiterRepository recruiterRepository;
+
+    @Autowired(required = false)
+    private CompanyRepository companyRepository;
 
     public Optional<Authentication> getAuthentication() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
@@ -113,6 +120,20 @@ public class CurrentUserService {
                 .orElse(false);
     }
 
+    public void assertCompanyNotDeleted(Long companyId) {
+        if (companyId == null || companyRepository == null) {
+            return;
+        }
+        companyRepository.findById(companyId).ifPresent(company -> {
+            if (company.isDeleted()) {
+                throw new ResponseStatusException(
+                        HttpStatus.FORBIDDEN,
+                        CompanyService.DELETED_COMPANY_FORBIDDEN_MSG
+                );
+            }
+        });
+    }
+
     public void assertCanManageCompany(Long companyId) {
         if (isAdmin()) {
             return;
@@ -124,6 +145,7 @@ public class CurrentUserService {
                     "Bạn không có quyền quản lý công ty này"
             );
         }
+        assertCompanyNotDeleted(companyId);
     }
 
     public void assertCanManageJobPost(JobPost jobPost) {
@@ -143,6 +165,9 @@ public class CurrentUserService {
                     HttpStatus.FORBIDDEN,
                     "Bạn không có quyền quản lý tin tuyển dụng này"
             );
+        }
+        if (jobPost != null && jobPost.getCompany() != null) {
+            assertCompanyNotDeleted(jobPost.getCompany().getId());
         }
     }
 }

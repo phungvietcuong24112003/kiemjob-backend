@@ -1,7 +1,6 @@
 package com.kiemjob.backend.scheduler;
 
 import com.kiemjob.backend.repository.CvAnalysisRepository;
-import com.kiemjob.backend.service.CvAutoAnalysisService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
@@ -22,7 +21,7 @@ import java.util.List;
 public class CvAnalysisScheduler {
 
     private final CvAnalysisRepository cvAnalysisRepository;
-    private final CvAutoAnalysisService autoAnalysisService;
+    private final com.kiemjob.backend.service.cvparser.RuleBasedCvAnalysisService ruleBasedCvAnalysisService;
 
     /**
      * Chạy mỗi 10 phút: Quét và gọi phân tích lại cho các CV public cần xử lý.
@@ -43,7 +42,7 @@ public class CvAnalysisScheduler {
         log.info("CvAnalysisScheduler: Bắt đầu xử lý thử lại cho {} CV public cần phân tích", cvIds.size());
         for (Long cvId : cvIds) {
             try {
-                autoAnalysisService.analyzeCvAsync(cvId);
+                ruleBasedCvAnalysisService.analyzeAndPublish(null, cvId);
             } catch (Exception ex) {
                 log.error("CvAnalysisScheduler: Lỗi khi thử lại phân tích cho CV ID {}: {}", cvId, ex.getMessage());
             }

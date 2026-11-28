@@ -27,9 +27,11 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @Configuration
 @EnableMethodSecurity
@@ -85,9 +87,9 @@ public class SecurityConfig {
                                 .maxAgeInSeconds(31536000)
                         )
                         .contentTypeOptions(Customizer.withDefaults())
-                        .frameOptions(frame -> frame.deny())
+                        .frameOptions(frame -> frame.sameOrigin())
                         .contentSecurityPolicy(csp -> csp
-                                .policyDirectives("default-src 'self'; frame-ancestors 'none';")
+                                .policyDirectives("default-src 'self'; frame-ancestors 'self';")
                         )
                 )
 
@@ -159,7 +161,9 @@ public class SecurityConfig {
                                 "/api/companies/{companyId}/links",
                                 "/api/companies/{companyId}/links/**",
                                 "/api/companies/{companyId}/addresses",
-                                "/api/companies/{companyId}/addresses/**"
+                                "/api/companies/{companyId}/addresses/**",
+                                "/uploads/**",
+                                "/api/uploads/**"
                         ).permitAll()
 
                         // GET công khai: Danh mục kỹ năng, ngành nghề, tỉnh thành, gói tính năng
@@ -201,6 +205,9 @@ public class SecurityConfig {
                                 "/ws/**"
                         ).permitAll()
 
+                        // Endpoints hỗ trợ kiểm thử môi trường phát triển (DEV)
+                        .requestMatchers("/api/dev/**").permitAll()
+
                         // Endpoint quản trị viên
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
 
@@ -233,7 +240,21 @@ public class SecurityConfig {
     ) {
         CorsConfiguration configuration = new CorsConfiguration();
 
-        configuration.setAllowedOrigins(List.of(allowedOrigins.split(",")));
+        List<String> origins = Arrays.stream(allowedOrigins.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toList());
+
+        // Hỗ trợ thêm các dải mạng LAN / Wi-Fi cho cả HTTP và HTTPS để truy cập từ điện thoại hoặc thiết bị khác
+        origins.add("http://192.168.*:[*]");
+        origins.add("https://192.168.*:[*]");
+        origins.add("http://172.24.*:[*]");
+        origins.add("https://172.24.*:[*]");
+        origins.add("http://10.*:[*]");
+        origins.add("https://10.*:[*]");
+        origins.add("https://localhost:[*]");
+
+        configuration.setAllowedOriginPatterns(origins);
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(List.of("Content-Type", "Authorization", "X-CSRF-TOKEN", "Idempotency-Key"));
         configuration.setAllowCredentials(true);

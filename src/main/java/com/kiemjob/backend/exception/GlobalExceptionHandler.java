@@ -127,6 +127,22 @@ public class GlobalExceptionHandler {
         );
     }
 
+    @ExceptionHandler(com.kiemjob.backend.service.cvparser.CvParsingException.class)
+    public ResponseEntity<Map<String, Object>> handleCvParsingException(
+            com.kiemjob.backend.service.cvparser.CvParsingException ex) {
+
+        HttpStatus status = ex.getErrorCode().getHttpStatus();
+        return ResponseEntity.status(status).body(
+                Map.of(
+                        "timestamp", Instant.now().toString(),
+                        "status", status.value(),
+                        "error", status.getReasonPhrase(),
+                        "code", ex.getErrorCode().getCode(),
+                        "message", ex.getMessage()
+                )
+        );
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleUnhandledException(Exception ex) {
         log.error("Unhandled internal server error: ", ex);

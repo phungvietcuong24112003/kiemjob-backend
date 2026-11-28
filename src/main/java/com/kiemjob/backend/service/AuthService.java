@@ -5,7 +5,9 @@ import com.kiemjob.backend.entity.*;
 import com.kiemjob.backend.repository.*;
 import com.kiemjob.backend.security.JwtService;
 import com.kiemjob.backend.service.email.EmailService;
+import com.kiemjob.backend.service.redis.RedisService;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -29,6 +31,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class AuthService {
@@ -44,6 +47,7 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final EmailService emailService;
+    private final RedisService redisService;
     private final SecureRandom secureRandom = new SecureRandom();
     private final int otpExpirationMinutes;
     private final String otpPepper;
@@ -55,6 +59,21 @@ public class AuthService {
     private final ConcurrentMap<String, OtpAttemptState> otpAttemptMap = new ConcurrentHashMap<>();
 
     private void checkOtpLockout(String key) {
+        if (redisService != null) {
+            String lockoutKey = "otp:lockout:" + key;
+            if (redisService.hasKey(lockoutKey)) {
+                Long remainingSec = redisService.getExpire(lockoutKey, TimeUnit.SECONDS);
+                long remainingMinutes = (remainingSec != null && remainingSec > 0)
+                        ? Math.max(1, (remainingSec + 59) / 60)
+                        : OTP_LOCKOUT_MINUTES;
+                throw new ResponseStatusException(
+                        HttpStatus.TOO_MANY_REQUESTS,
+                        "Bạn đã nhập sai mã OTP quá 5 lần. Vui lòng thử lại sau " + remainingMinutes + " phút hoặc yêu cầu mã mới."
+                );
+            }
+        }
+
+        // In-memory fallback
         OtpAttemptState state = otpAttemptMap.get(key);
         if (state != null && state.lockedUntil() != null) {
             if (Instant.now().isBefore(state.lockedUntil())) {
@@ -70,6 +89,26 @@ public class AuthService {
     }
 
     private void recordFailedOtpAttempt(String key, Long accountId, String purpose) {
+        if (redisService != null) {
+            String attemptsKey = "otp:attempts:" + key;
+            Long count = redisService.increment(attemptsKey);
+            if (count != null) {
+                if (count == 1) {
+                    redisService.expire(attemptsKey, OTP_LOCKOUT_MINUTES, TimeUnit.MINUTES);
+                }
+                if (count >= MAX_OTP_ATTEMPTS) {
+                    redisService.setString("otp:lockout:" + key, "locked", OTP_LOCKOUT_MINUTES, TimeUnit.MINUTES);
+                    if (accountId != null && purpose != null) {
+                        for (AuthToken t : authTokenRepository.findAllByAccountIdAndPurposeAndUsedAtIsNull(accountId, purpose)) {
+                            t.setUsedAt(LocalDateTime.now());
+                            authTokenRepository.save(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        // In-memory fallback
         otpAttemptMap.compute(key, (k, existing) -> {
             int count = (existing == null) ? 1 : existing.failedAttempts() + 1;
             if (count >= MAX_OTP_ATTEMPTS) {
@@ -86,9 +125,33 @@ public class AuthService {
     }
 
     private void clearOtpAttempts(String key) {
+        if (redisService != null) {
+            redisService.delete("otp:attempts:" + key);
+            redisService.delete("otp:lockout:" + key);
+        }
         otpAttemptMap.remove(key);
     }
 
+    private void checkResendCooldown(String email, String purpose) {
+        if (redisService == null) return;
+        String cooldownKey = "otp:cooldown:" + email + ":" + purpose;
+        if (redisService.hasKey(cooldownKey)) {
+            Long remainingSec = redisService.getExpire(cooldownKey, TimeUnit.SECONDS);
+            long sec = (remainingSec != null && remainingSec > 0) ? remainingSec : 60;
+            throw new ResponseStatusException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "Vui lòng đợi " + sec + " giây trước khi yêu cầu gửi lại mã OTP."
+            );
+        }
+    }
+
+    private void setResendCooldown(String email, String purpose) {
+        if (redisService == null) return;
+        String cooldownKey = "otp:cooldown:" + email + ":" + purpose;
+        redisService.setString(cooldownKey, "1", 60, TimeUnit.SECONDS);
+    }
+
+    @Autowired
     public AuthService(
             AccountRepository accountRepository,
             AuthTokenRepository authTokenRepository,
@@ -98,6 +161,7 @@ public class AuthService {
             PasswordEncoder passwordEncoder,
             JwtService jwtService,
             EmailService emailService,
+            @Autowired(required = false) RedisService redisService,
             @Value("${app.otp.expiration-minutes:10}")
             int otpExpirationMinutes,
             @Value("${app.otp.pepper}") String otpPepper
@@ -110,8 +174,26 @@ public class AuthService {
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
         this.emailService = emailService;
+        this.redisService = redisService;
         this.otpExpirationMinutes = otpExpirationMinutes;
         this.otpPepper = otpPepper;
+    }
+
+    public AuthService(
+            AccountRepository accountRepository,
+            AuthTokenRepository authTokenRepository,
+            CandidateRepository candidateRepository,
+            RecruiterRepository recruiterRepository,
+            CompanyRepository companyRepository,
+            PasswordEncoder passwordEncoder,
+            JwtService jwtService,
+            EmailService emailService,
+            int otpExpirationMinutes,
+            String otpPepper
+    ) {
+        this(accountRepository, authTokenRepository, candidateRepository, recruiterRepository,
+                companyRepository, passwordEncoder, jwtService, emailService, null,
+                otpExpirationMinutes, otpPepper);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -147,6 +229,7 @@ public class AuthService {
         }
 
         issueVerificationOtp(account);
+        setResendCooldown(email, VERIFY_EMAIL);
 
         return new AuthMessageResponse(
                 "Đăng ký thành công. Vui lòng kiểm tra email để lấy mã OTP xác minh."
@@ -160,6 +243,7 @@ public class AuthService {
     @Transactional
     public AuthMessageResponse resendOtp(ResendOtpRequest request) {
         String email = normalizeEmail(request.email());
+        checkResendCooldown(email, VERIFY_EMAIL);
         clearOtpAttempts(email + ":" + VERIFY_EMAIL);
 
         Optional<Account> accountOpt = accountRepository.findByEmailIgnoreCase(email);
@@ -174,6 +258,7 @@ public class AuthService {
         }
 
         issueVerificationOtp(account);
+        setResendCooldown(email, VERIFY_EMAIL);
 
         return new AuthMessageResponse(
                 "Đã gửi lại mã OTP. Vui lòng kiểm tra email."
@@ -297,6 +382,7 @@ public class AuthService {
     @Transactional
     public AuthMessageResponse forgotPassword(ForgotPasswordRequest request) {
         String email = normalizeEmail(request.email());
+        checkResendCooldown(email, RESET_PASSWORD);
         clearOtpAttempts(email + ":" + RESET_PASSWORD);
 
         Optional<Account> accountOpt = accountRepository.findByEmailIgnoreCase(email);
@@ -335,6 +421,8 @@ public class AuthService {
                     "Không thể gửi email OTP. Vui lòng thử lại sau."
             );
         }
+
+        setResendCooldown(email, RESET_PASSWORD);
 
         return new AuthMessageResponse(
                 "Mã xác thực OTP đã được gửi đến email của bạn."

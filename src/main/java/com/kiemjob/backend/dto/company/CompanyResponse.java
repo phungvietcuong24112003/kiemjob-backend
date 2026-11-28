@@ -4,6 +4,8 @@ import com.kiemjob.backend.entity.Company;
 import lombok.Getter;
 import lombok.Setter;
 
+import java.time.LocalDateTime;
+
 @Getter
 @Setter
 public class CompanyResponse {
@@ -19,6 +21,8 @@ public class CompanyResponse {
     private String status;
     private String membershipTier;
     private Long totalSpending;
+    private LocalDateTime deletedAt;
+    private Long deletedBy;
 
     public String getSubscriptionType() {
         return membershipTier;
@@ -36,8 +40,11 @@ public class CompanyResponse {
         response.setPhone(company.getPhone());
         response.setDescription(company.getDescription());
         response.setStatus(company.getStatus());
-        response.setMembershipTier(company.getMembershipTier());
-        response.setTotalSpending(company.getTotalSpending() != null ? company.getTotalSpending() : 0L);
+        Long spending = company.getTotalSpending() != null ? company.getTotalSpending() : 0L;
+        response.setMembershipTier(Company.calculateMembershipTier(spending));
+        response.setTotalSpending(spending);
+        response.setDeletedAt(company.getDeletedAt());
+        response.setDeletedBy(company.getDeletedBy());
 
         return response;
     }

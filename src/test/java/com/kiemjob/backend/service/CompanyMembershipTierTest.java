@@ -54,9 +54,13 @@ public class CompanyMembershipTierTest {
         assertEquals("gold", Company.calculateMembershipTier(3_500_000L));
         assertEquals("gold", Company.calculateMembershipTier(4_999_999L));
 
-        // Từ 5.000.000 trở lên -> platinum
+        // Từ 5.000.000 đến dưới 10.000.000 -> platinum
         assertEquals("platinum", Company.calculateMembershipTier(5_000_000L));
-        assertEquals("platinum", Company.calculateMembershipTier(10_000_000L));
+        assertEquals("platinum", Company.calculateMembershipTier(9_999_999L));
+
+        // Từ 10.000.000 trở lên -> diamond
+        assertEquals("diamond", Company.calculateMembershipTier(10_000_000L));
+        assertEquals("diamond", Company.calculateMembershipTier(16_000_000L));
     }
 
     @Test
@@ -85,6 +89,11 @@ public class CompanyMembershipTierTest {
         company.addSpending(3_000_000L);
         assertEquals(5_000_000L, company.getTotalSpending());
         assertEquals("platinum", company.getMembershipTier());
+
+        // Lần 5: Nạp thêm 5.000.000đ -> tổng 10.000.000đ -> thăng hạng diamond
+        company.addSpending(5_000_000L);
+        assertEquals(10_000_000L, company.getTotalSpending());
+        assertEquals("diamond", company.getMembershipTier());
     }
 
     @Test

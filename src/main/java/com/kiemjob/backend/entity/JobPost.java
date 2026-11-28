@@ -4,10 +4,14 @@ import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 
 @Entity
 @Table(name = "job_posts")
@@ -85,4 +89,8 @@ public class JobPost {
 
     @Column(name = "paid_until")
     private LocalDateTime paidUntil;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "required_skills", nullable = false, columnDefinition = "jsonb")
+    private List<String> requiredSkills = new ArrayList<>();
 }

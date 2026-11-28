@@ -72,6 +72,17 @@ public class FeaturedOrderService {
                         "Tài khoản chưa có hồ sơ recruiter"
                 ));
 
+        if (recruiter.getCompanyId() != null) {
+            companyRepository.findById(recruiter.getCompanyId()).ifPresent(company -> {
+                if (company.isDeleted()) {
+                    throw new ResponseStatusException(
+                            HttpStatus.FORBIDDEN,
+                            CompanyService.DELETED_COMPANY_FORBIDDEN_MSG
+                    );
+                }
+            });
+        }
+
         String requestHash = sha256("planId=" + request.planId() + "&jobId=" + request.jobId());
 
         // Kiểm tra idempotency trước khi tạo đơn mới.

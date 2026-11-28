@@ -2,218 +2,50 @@ package com.kiemjob.backend.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.kiemjob.backend.ai.util.JsonResponseParser;
-import com.kiemjob.backend.ai.util.PromptTemplates;
+import com.kiemjob.backend.dto.cvsearch.CvSearchRequest;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.CvSearchResult;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.SearchFilters;
-import com.kiemjob.backend.service.ai.GroqClient;
+import com.kiemjob.backend.service.cvparser.*;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Service tìm kiếm CV 3 tầng cho nhà tuyển dụng:
- * Tầng 1 – AI hiểu câu hỏi tự nhiên → bộ lọc JSON
- * Tầng 2 – SQL lọc JSONB trên cv_analysis.parsed_data
- * Tầng 3 – AI xếp hạng ứng viên theo mức phù hợp
+ * Service tìm kiếm CV có cấu trúc và xếp hạng bằng Rule-based Engine trong Spring Boot.
+ *
+ * KIẾN TRÚC TỐI ƯU HÓA:
+ * Tầng 1: Nhận diện tiêu chí từ câu hỏi tự nhiên bằng Regex & Dictionaries (Skill, Title, Location, Edu, Exp)
+ *         kết hợp hợp nhất với các bộ lọc có cấu trúc gửi lên từ NTD.
+ * Tầng 2: SQL Filter JSONB trên PostgreSQL tận dụng GIN index trên parsed_data->'searchProfile'->'skills'.
+ * Tầng 3: In-memory Weighted Re-ranking tính điểm khớp chính xác từng CV qua WeightedMatchingService.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CvSearchService {
 
-    private static final Set<String> VALID_EDUCATION_LEVELS = Set.of(
-            "dai_hoc", "cao_dang", "thac_si", "tien_si", "khac"
-    );
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L; // 5 phút
-    private static final int MAX_SQL_CANDIDATES = 30;
     private static final int MIN_RESULTS_THRESHOLD = 5;
 
-    private final GroqClient groqClient;
-    private final PromptTemplates promptTemplates;
-    private final JsonResponseParser jsonResponseParser;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
 
-    // Cache đơn giản: key = SHA-256(normalizedQuery + "|" + size), value = CacheEntry
     private final ConcurrentHashMap<String, CacheEntry> cache = new ConcurrentHashMap<>();
 
     private record CacheEntry(CvSearchResponse response, long timestamp) {}
 
-    /**
-     * Phương thức chính: tìm kiếm CV theo câu hỏi tự nhiên.
-     */
-    public CvSearchResponse search(String query, int size) {
-        long startTime = System.currentTimeMillis();
-
-        // 1. Chuẩn hóa query
-        String normalizedQuery = normalizeQuery(query);
-        if (normalizedQuery.isBlank()) {
-            return CvSearchResponse.builder()
-                    .parsedFilters(SearchFilters.builder().build())
-                    .results(List.of())
-                    .totalFound(0)
-                    .searchTimeMs(System.currentTimeMillis() - startTime)
-                    .build();
-        }
-
-        // 2. Kiểm tra cache
-        String cacheKey = computeCacheKey(normalizedQuery, size);
-        CacheEntry cached = cache.get(cacheKey);
-        if (cached != null && (System.currentTimeMillis() - cached.timestamp) < CACHE_TTL_MS) {
-            log.info("CV Search cache hit (query length: {})", normalizedQuery.length());
-            return cached.response;
-        }
-
-        // 3. Tầng 1: AI hiểu câu hỏi
-        SearchFilters filters = parseQuery(normalizedQuery);
-
-        // 4. Tầng 2: SQL lọc JSONB
-        List<CandidateProfile> candidates = filterCandidates(filters);
-        int totalFound = candidates.size();
-
-        CvSearchResponse response;
-        if (candidates.isEmpty()) {
-            // Không có kết quả → trả rỗng, KHÔNG gọi AI rank
-            response = CvSearchResponse.builder()
-                    .parsedFilters(filters)
-                    .results(List.of())
-                    .totalFound(0)
-                    .searchTimeMs(System.currentTimeMillis() - startTime)
-                    .build();
-        } else {
-            // 5. Tầng 3: AI xếp hạng
-            List<CvSearchResult> results = rankCandidates(normalizedQuery, filters, candidates, size);
-            response = CvSearchResponse.builder()
-                    .parsedFilters(filters)
-                    .results(results)
-                    .totalFound(totalFound)
-                    .searchTimeMs(System.currentTimeMillis() - startTime)
-                    .build();
-        }
-
-        // 6. Lưu cache
-        cache.put(cacheKey, new CacheEntry(response, System.currentTimeMillis()));
-        log.info("CV Search completed: query length={}, totalFound={}, returned={}, time={}ms",
-                normalizedQuery.length(), totalFound, response.getResults().size(),
-                response.getSearchTimeMs());
-
-        return response;
-    }
-
-    // ============================================================
-    // TẦNG 1: Phân tích câu hỏi bằng AI
-    // ============================================================
-
-    SearchFilters parseQuery(String query) {
-        try {
-            String systemPrompt = promptTemplates.render("cv-search-query-system", Map.of());
-            String userPrompt = promptTemplates.render("cv-search-query-user", Map.of("query", query));
-
-            String rawJson = groqClient.generateJson(systemPrompt, userPrompt);
-            String cleanJson = jsonResponseParser.cleanJson(rawJson);
-            JsonNode rootNode = objectMapper.readTree(cleanJson);
-
-            return validateAndBuildFilters(rootNode);
-        } catch (Exception ex) {
-            log.warn("Tầng 1 - AI phân tích query thất bại, fallback tách từ khóa: {}", ex.getMessage());
-            return fallbackParseQuery(query);
-        }
-    }
-
-    private SearchFilters validateAndBuildFilters(JsonNode node) {
-        SearchFilters.SearchFiltersBuilder builder = SearchFilters.builder();
-
-        // industry
-        String industry = getTextOrNull(node, "industry");
-        if (industry != null) {
-            industry = truncate(industry, 100);
-        }
-        builder.industry(industry);
-
-        // titles (max 10)
-        builder.titles(getStringList(node, "titles", 10, 100));
-
-        // skills (lowercase, max 20)
-        List<String> skills = getStringList(node, "skills", 20, 50).stream()
-                .map(s -> s.trim().toLowerCase())
-                .filter(s -> !s.isBlank())
-                .distinct()
-                .collect(Collectors.toList());
-        builder.skills(skills);
-
-        // minYears / maxYears (clamp 0-50)
-        builder.minYears(clampDouble(getDoubleOrNull(node, "minYears"), 0.0, 50.0));
-        builder.maxYears(clampDouble(getDoubleOrNull(node, "maxYears"), 0.0, 50.0));
-
-        // educationLevel
-        String eduLevel = getTextOrNull(node, "educationLevel");
-        if (eduLevel != null) {
-            eduLevel = eduLevel.trim().toLowerCase();
-            if (!VALID_EDUCATION_LEVELS.contains(eduLevel)) {
-                eduLevel = null;
-            }
-        }
-        builder.educationLevel(eduLevel);
-
-        // location
-        String location = getTextOrNull(node, "location");
-        if (location != null) {
-            location = truncate(location.trim(), 100);
-        }
-        builder.location(location);
-
-        // keywords (max 10)
-        builder.keywords(getStringList(node, "keywords", 10, 100).stream()
-                .map(s -> s.trim().toLowerCase())
-                .filter(s -> !s.isBlank())
-                .distinct()
-                .collect(Collectors.toList()));
-
-        return builder.build();
-    }
-
-    /**
-     * Fallback khi AI lỗi: tách query thành từ khóa đơn giản.
-     */
-    SearchFilters fallbackParseQuery(String query) {
-        // Bỏ stopwords tiếng Việt cơ bản
-        Set<String> stopwords = Set.of(
-                "và", "hoặc", "ở", "tại", "của", "cho", "với", "có", "là",
-                "được", "để", "này", "đó", "từ", "trong", "trên", "các",
-                "một", "những", "không", "cần", "biết", "năm", "kinh", "nghiệm"
-        );
-
-        List<String> keywords = Arrays.stream(query.toLowerCase().split("[\\s,;.]+"))
-                .map(String::trim)
-                .filter(w -> !w.isBlank() && w.length() >= 2 && !stopwords.contains(w))
-                .distinct()
-                .limit(10)
-                .collect(Collectors.toList());
-
-        return SearchFilters.builder()
-                .keywords(keywords)
-                .skills(List.of())
-                .titles(List.of())
-                .build();
-    }
-
-    // ============================================================
-    // TẦNG 2: Lọc SQL trên JSONB
-    // ============================================================
-
-    /**
-     * DTO nội bộ chứa thông tin profile từ native query
-     */
     record CandidateProfile(
             Long cvId,
             Long candidateId,
@@ -226,37 +58,234 @@ public class CvSearchService {
             BigDecimal qualityScore
     ) {}
 
+    /**
+     * Phương thức tìm kiếm cũ (nhận query và size) để đảm bảo tương thích ngược.
+     */
+    public CvSearchResponse search(String query, int size) {
+        return search(CvSearchRequest.builder()
+                .query(query)
+                .size(size)
+                .build());
+    }
+
+    /**
+     * Phương thức tìm kiếm chính: nhận CvSearchRequest chứa câu tìm kiếm và các bộ lọc có cấu trúc.
+     */
+    public CvSearchResponse search(CvSearchRequest request) {
+        long startTime = System.currentTimeMillis();
+
+        int page = request.getPage() != null ? Math.max(0, request.getPage()) : 0;
+        int size = request.getSize() != null ? Math.max(1, Math.min(50, request.getSize())) : 10;
+        String rawQuery = request.getQuery() != null ? request.getQuery().trim() : "";
+
+        // Tầng 1: Xây dựng SearchFilters từ query + structured filters
+        SearchFilters filters = buildCombinedFilters(rawQuery, request);
+        boolean emptyFilters = isEmptyFilters(filters);
+
+        // Kiểm tra cache (bỏ qua cache khi không có bộ lọc để trả về 10 CV ngẫu nhiên mỗi lần tải)
+        String cacheKey = computeCacheKey(filters, page, size);
+        if (!emptyFilters) {
+            CacheEntry cached = cache.get(cacheKey);
+            if (cached != null && (System.currentTimeMillis() - cached.timestamp) < CACHE_TTL_MS) {
+                log.info("CV Search cache hit cho key: {}", cacheKey);
+                return cached.response;
+            }
+        }
+
+        // Tầng 2: Lọc SQL trên PostgreSQL
+        List<CandidateProfile> candidates = emptyFilters
+                ? fetchRandomPublicCandidates(size)
+                : filterCandidates(filters);
+        int totalFound = candidates.size();
+
+        CvSearchResponse response;
+        if (candidates.isEmpty()) {
+            response = CvSearchResponse.builder()
+                    .parsedFilters(filters)
+                    .results(List.of())
+                    .totalFound(0)
+                    .searchTimeMs(System.currentTimeMillis() - startTime)
+                    .build();
+        } else {
+            // Tầng 3: Re-ranking bằng WeightedMatchingService (giữ nguyên thứ tự ngẫu nhiên khi không có bộ lọc)
+            List<CvSearchResult> pagedResults = rankCandidates(filters, request.getJobTitle(), candidates, page, size, !emptyFilters);
+            response = CvSearchResponse.builder()
+                    .parsedFilters(filters)
+                    .results(pagedResults)
+                    .totalFound(totalFound)
+                    .searchTimeMs(System.currentTimeMillis() - startTime)
+                    .build();
+        }
+
+        if (!emptyFilters) {
+            cache.put(cacheKey, new CacheEntry(response, System.currentTimeMillis()));
+        }
+        log.info("CV Search hoàn thành: totalFound={}, page={}, size={}, time={}ms",
+                totalFound, page, response.getResults().size(), response.getSearchTimeMs());
+
+        return response;
+    }
+
+    // ============================================================
+    // TẦNG 1: Xây dựng bộ lọc tổng hợp (Rule-based)
+    // ============================================================
+
+    public SearchFilters parseQuery(String query) {
+        if (query == null || query.isBlank()) {
+            return SearchFilters.builder().build();
+        }
+
+        String clean = query.trim();
+        List<String> extractedSkills = SkillDictionary.extractSkills(clean);
+        List<String> extractedTitles = JobTitleParser.extractJobTitles(clean);
+        String extractedLocation = ProfileMetadataParser.extractLocation(clean);
+        String detectedIndustry = ProfileMetadataParser.detectIndustry(extractedSkills, extractedTitles);
+        String detectedEducation = EducationParser.parseEducation(clean);
+
+        // Regex bóc tách số năm kinh nghiệm: ví dụ "3 năm", "2+ năm", "5 years", "tối thiểu 2 năm"
+        Double minYears = null;
+        Pattern pattern = Pattern.compile("(?i)(?:tối\\s*thiểu|trên|từ|hơn|ít\\s*nhất)?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:\\+)?\\s*(?:năm|year|yoe)");
+        Matcher matcher = pattern.matcher(clean);
+        if (matcher.find()) {
+            try {
+                minYears = Double.parseDouble(matcher.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+
+        return SearchFilters.builder()
+                .industry("Tổng hợp".equalsIgnoreCase(detectedIndustry) ? null : detectedIndustry)
+                .titles(extractedTitles)
+                .skills(extractedSkills)
+                .minYears(minYears)
+                .educationLevel("khac".equals(detectedEducation) ? null : detectedEducation)
+                .location(extractedLocation)
+                .keywords(List.of())
+                .build();
+    }
+
+    private SearchFilters buildCombinedFilters(String query, CvSearchRequest request) {
+        SearchFilters fromQuery = parseQuery(query);
+
+        SearchFilters.SearchFiltersBuilder builder = SearchFilters.builder();
+
+        // Gộp kỹ năng: ưu tiên kỹ năng từ request, bổ sung từ query nếu có
+        Set<String> mergedSkills = new LinkedHashSet<>();
+        if (request.getSkills() != null && !request.getSkills().isEmpty()) {
+            mergedSkills.addAll(SkillDictionary.normalizeSkills(request.getSkills()));
+        }
+        if (fromQuery.getSkills() != null) {
+            mergedSkills.addAll(fromQuery.getSkills());
+        }
+        builder.skills(new ArrayList<>(mergedSkills));
+
+        // Chức danh vị trí
+        List<String> titles = new ArrayList<>();
+        if (request.getJobTitle() != null && !request.getJobTitle().isBlank()) {
+            titles.add(request.getJobTitle().trim());
+        } else if (fromQuery.getTitles() != null && !fromQuery.getTitles().isEmpty()) {
+            titles.addAll(fromQuery.getTitles());
+        }
+        builder.titles(titles);
+
+        // Năm kinh nghiệm tối thiểu
+        Double minYears = request.getMinYears() != null ? request.getMinYears() : fromQuery.getMinYears();
+        builder.minYears(minYears);
+
+        // Học vấn
+        String educationLevel = request.getEducationLevel() != null && !request.getEducationLevel().isBlank()
+                ? request.getEducationLevel().trim() : fromQuery.getEducationLevel();
+        builder.educationLevel(educationLevel);
+
+        // Địa điểm
+        String location = request.getLocation() != null && !request.getLocation().isBlank()
+                ? request.getLocation().trim() : fromQuery.getLocation();
+        builder.location(location);
+
+        // Ngành nghề
+        String industry = request.getIndustry() != null && !request.getIndustry().isBlank()
+                ? request.getIndustry().trim() : fromQuery.getIndustry();
+        builder.industry(industry);
+
+        builder.keywords(fromQuery.getKeywords());
+        return builder.build();
+    }
+
+    private boolean isEmptyFilters(SearchFilters filters) {
+        if (filters == null) return true;
+        return (filters.getIndustry() == null || filters.getIndustry().isBlank())
+                && (filters.getTitles() == null || filters.getTitles().isEmpty())
+                && (filters.getSkills() == null || filters.getSkills().isEmpty())
+                && filters.getMinYears() == null
+                && (filters.getEducationLevel() == null || filters.getEducationLevel().isBlank())
+                && (filters.getLocation() == null || filters.getLocation().isBlank())
+                && (filters.getKeywords() == null || filters.getKeywords().isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<CandidateProfile> fetchRandomPublicCandidates(int limit) {
+        int safeLimit = Math.max(1, Math.min(50, limit));
+        String sql = "SELECT ca.cv_id, c.id as candidate_id, c.fullname, c.headline, c.avatarurl, " +
+                "p.name as province_name, " +
+                "CAST(ca.parsed_data AS text) as parsed_data_json, " +
+                "ca.summary, ca.quality_score " +
+                "FROM cv_analysis ca " +
+                "JOIN cvs cv ON cv.id = ca.cv_id " +
+                "JOIN candidates c ON c.id = cv.candidate_id " +
+                "LEFT JOIN provinces p ON p.id = c.province_id " +
+                "WHERE cv.is_public = true " +
+                "AND ca.analysis_status = 'completed' " +
+                "AND ca.parsed_data IS NOT NULL " +
+                "ORDER BY RANDOM() " +
+                "LIMIT :limit";
+
+        Query query = entityManager.createNativeQuery(sql);
+        query.setParameter("limit", safeLimit);
+        List<Object[]> rows = query.getResultList();
+        List<CandidateProfile> candidates = new ArrayList<>();
+        for (Object[] row : rows) {
+            candidates.add(new CandidateProfile(
+                    toLong(row[0]),
+                    toLong(row[1]),
+                    toStr(row[2]),
+                    toStr(row[3]),
+                    toStr(row[4]),
+                    toStr(row[5]),
+                    toStr(row[6]),
+                    toStr(row[7]),
+                    toBigDecimal(row[8])
+            ));
+        }
+        return candidates;
+    }
+
+    // ============================================================
+    // TẦNG 2: Lọc SQL trên PostgreSQL (JSONB + GIN index)
+    // ============================================================
+
     List<CandidateProfile> filterCandidates(SearchFilters filters) {
-        // Thử lọc chặt trước, nới lỏng dần nếu ít kết quả
         List<CandidateProfile> results = executeFilter(filters, true, true);
 
+        // Chiến lược nới lỏng nếu quá ít kết quả: bỏ location -> bỏ minYears
         if (results.size() < MIN_RESULTS_THRESHOLD && filters.getLocation() != null) {
-            // Nới lỏng: bỏ location
             SearchFilters relaxed1 = SearchFilters.builder()
                     .industry(filters.getIndustry())
                     .titles(filters.getTitles())
                     .skills(filters.getSkills())
                     .minYears(filters.getMinYears())
-                    .maxYears(filters.getMaxYears())
                     .educationLevel(filters.getEducationLevel())
-                    .location(null) // bỏ location
-                    .keywords(filters.getKeywords())
+                    .location(null)
                     .build();
             results = executeFilter(relaxed1, true, false);
         }
 
-        if (results.size() < MIN_RESULTS_THRESHOLD
-                && (filters.getMinYears() != null || filters.getMaxYears() != null)) {
-            // Nới lỏng thêm: bỏ cả years
+        if (results.size() < MIN_RESULTS_THRESHOLD && filters.getMinYears() != null) {
             SearchFilters relaxed2 = SearchFilters.builder()
                     .industry(filters.getIndustry())
                     .titles(filters.getTitles())
                     .skills(filters.getSkills())
-                    .minYears(null) // bỏ minYears
-                    .maxYears(null) // bỏ maxYears
+                    .minYears(null)
                     .educationLevel(filters.getEducationLevel())
-                    .location(null) // đã bỏ location
-                    .keywords(filters.getKeywords())
+                    .location(null)
                     .build();
             results = executeFilter(relaxed2, false, false);
         }
@@ -282,40 +311,29 @@ public class CvSearchService {
         Map<String, Object> params = new HashMap<>();
         int paramIdx = 0;
 
-        // Filter by minYears
+        // 1. Min years
         if (useYears && filters.getMinYears() != null) {
             String param = "minYears" + (paramIdx++);
-            sql.append("AND (ca.parsed_data->'searchProfile'->>'yearsExperience')::numeric >= :")
-               .append(param).append(" ");
+            sql.append("AND (ca.parsed_data->'searchProfile'->>'yearsExperience')::numeric >= :").append(param).append(" ");
             params.put(param, filters.getMinYears());
         }
 
-        // Filter by maxYears
-        if (useYears && filters.getMaxYears() != null) {
-            String param = "maxYears" + (paramIdx++);
-            sql.append("AND (ca.parsed_data->'searchProfile'->>'yearsExperience')::numeric <= :")
-               .append(param).append(" ");
-            params.put(param, filters.getMaxYears());
-        }
-
-        // Filter by location (trên searchProfile.location HOẶC provinces.name)
+        // 2. Location
         if (useLocation && filters.getLocation() != null && !filters.getLocation().isBlank()) {
             String param = "location" + (paramIdx++);
-            sql.append("AND (LOWER(ca.parsed_data->'searchProfile'->>'location') LIKE LOWER(:")
-               .append(param).append(") ")
+            sql.append("AND (LOWER(ca.parsed_data->'searchProfile'->>'location') LIKE LOWER(:").append(param).append(") ")
                .append("OR LOWER(p.name) LIKE LOWER(:").append(param).append(")) ");
             params.put(param, "%" + filters.getLocation().trim() + "%");
         }
 
-        // Filter by industry
+        // 3. Industry
         if (filters.getIndustry() != null && !filters.getIndustry().isBlank()) {
             String param = "industry" + (paramIdx++);
-            sql.append("AND LOWER(ca.parsed_data->'searchProfile'->>'industry') LIKE LOWER(:")
-               .append(param).append(") ");
+            sql.append("AND LOWER(ca.parsed_data->'searchProfile'->>'industry') LIKE LOWER(:").append(param).append(") ");
             params.put(param, "%" + filters.getIndustry().trim() + "%");
         }
 
-        // Filter by skills: dùng unnest + ANY (tránh ?| xung đột JDBC)
+        // 4. Skills (khai thác GIN index trên parsed_data->'searchProfile'->'skills')
         if (filters.getSkills() != null && !filters.getSkills().isEmpty()) {
             List<String> lowerSkills = filters.getSkills().stream()
                     .map(String::toLowerCase)
@@ -326,15 +344,14 @@ public class CvSearchService {
             if (!lowerSkills.isEmpty()) {
                 String param = "skills" + (paramIdx++);
                 sql.append("AND EXISTS (")
-                   .append("SELECT 1 FROM jsonb_array_elements_text(")
-                   .append("ca.parsed_data->'searchProfile'->'skills'")
-                   .append(") AS skill WHERE skill = ANY(:").append(param).append(")")
+                   .append("SELECT 1 FROM jsonb_array_elements_text(ca.parsed_data->'searchProfile'->'skills') AS skill ")
+                   .append("WHERE LOWER(skill) = ANY(:").append(param).append(")")
                    .append(") ");
                 params.put(param, lowerSkills.toArray(new String[0]));
             }
         }
 
-        // Filter by titles
+        // 5. Job Titles
         if (filters.getTitles() != null && !filters.getTitles().isEmpty()) {
             List<String> titles = filters.getTitles().stream()
                     .filter(t -> t != null && !t.isBlank())
@@ -346,10 +363,10 @@ public class CvSearchService {
                     if (i > 0) titleCondition.append(" OR ");
                     String param = "title" + (paramIdx++);
                     titleCondition.append("EXISTS (")
-                            .append("SELECT 1 FROM jsonb_array_elements_text(")
-                            .append("ca.parsed_data->'searchProfile'->'jobTitles'")
-                            .append(") AS jt WHERE LOWER(jt) LIKE LOWER(:").append(param).append(")")
-                            .append(")");
+                            .append("SELECT 1 FROM jsonb_array_elements_text(ca.parsed_data->'searchProfile'->'jobTitles') AS jt ")
+                            .append("WHERE LOWER(jt) LIKE LOWER(:").append(param).append(")")
+                            .append(") OR LOWER(c.headline) LIKE LOWER(:").append(param).append(") ")
+                            .append("OR LOWER(cv.title) LIKE LOWER(:").append(param).append(")");
                     params.put(param, "%" + titles.get(i).trim() + "%");
                 }
                 titleCondition.append(") ");
@@ -357,334 +374,161 @@ public class CvSearchService {
             }
         }
 
-        sql.append("ORDER BY ca.quality_score DESC NULLS LAST ");
-        sql.append("LIMIT :maxLimit");
-        params.put("maxLimit", MAX_SQL_CANDIDATES);
-
-        Query nativeQuery = entityManager.createNativeQuery(sql.toString());
-        for (Map.Entry<String, Object> entry : params.entrySet()) {
-            nativeQuery.setParameter(entry.getKey(), entry.getValue());
+        // 6. Education Level
+        if (filters.getEducationLevel() != null && !filters.getEducationLevel().isBlank()) {
+            String param = "eduLevel" + (paramIdx++);
+            sql.append("AND ca.parsed_data->'searchProfile'->>'educationLevel' = :").append(param).append(" ");
+            params.put(param, filters.getEducationLevel().trim());
         }
 
-        List<Object[]> rows = nativeQuery.getResultList();
-        return rows.stream()
-                .map(row -> new CandidateProfile(
-                        toLong(row[0]),              // cv_id
-                        toLong(row[1]),              // candidate_id
-                        toStr(row[2]),               // fullname
-                        toStr(row[3]),               // headline
-                        toStr(row[4]),               // avatarurl
-                        toStr(row[5]),               // province_name
-                        toStr(row[6]),               // parsed_data_json
-                        toStr(row[7]),               // summary
-                        toBigDecimal(row[8])         // quality_score
-                ))
-                .toList();
-    }
+        sql.append("ORDER BY ca.quality_score DESC NULLS LAST LIMIT 1000");
 
-    // ============================================================
-    // TẦNG 3: AI xếp hạng ứng viên
-    // ============================================================
+        Query query = entityManager.createNativeQuery(sql.toString());
+        params.forEach(query::setParameter);
 
-    List<CvSearchResult> rankCandidates(
-            String query,
-            SearchFilters filters,
-            List<CandidateProfile> candidates,
-            int size
-    ) {
-        try {
-            // Tạo danh sách profile tóm tắt cho AI (KHÔNG gửi toàn bộ CV)
-            String candidatesJson = buildCandidatesSummaryForAi(candidates);
-            String filtersJson = objectMapper.writeValueAsString(filters);
-
-            String systemPrompt = promptTemplates.render("cv-search-rank-system",
-                    Map.of("maxResults", String.valueOf(size)));
-            String userPrompt = promptTemplates.render("cv-search-rank-user", Map.of(
-                    "query", query,
-                    "filters", filtersJson,
-                    "candidates", candidatesJson
+        List<Object[]> rows = query.getResultList();
+        List<CandidateProfile> candidates = new ArrayList<>();
+        for (Object[] row : rows) {
+            candidates.add(new CandidateProfile(
+                    toLong(row[0]),
+                    toLong(row[1]),
+                    toStr(row[2]),
+                    toStr(row[3]),
+                    toStr(row[4]),
+                    toStr(row[5]),
+                    toStr(row[6]),
+                    toStr(row[7]),
+                    toBigDecimal(row[8])
             ));
-
-            String rawJson = groqClient.generateJson(systemPrompt, userPrompt);
-            String cleanJson = jsonResponseParser.cleanJson(rawJson);
-            JsonNode rootNode = objectMapper.readTree(cleanJson);
-
-            return parseAndValidateRankings(rootNode, candidates, size);
-        } catch (Exception ex) {
-            log.warn("Tầng 3 - AI xếp hạng thất bại, fallback sắp xếp theo qualityScore: {}", ex.getMessage());
-            return fallbackRanking(candidates, size);
         }
+        return candidates;
     }
 
-    private String buildCandidatesSummaryForAi(List<CandidateProfile> candidates) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < candidates.size(); i++) {
-            CandidateProfile cp = candidates.get(i);
-            if (i > 0) sb.append(",");
-            sb.append("{");
-            sb.append("\"cvId\":").append(cp.cvId);
+    // ============================================================
+    // TẦNG 3: In-Memory Re-Ranking (WeightedMatchingService)
+    // ============================================================
 
-            try {
-                JsonNode parsedData = objectMapper.readTree(cp.parsedDataJson);
-                JsonNode sp = parsedData.path("searchProfile");
-                if (sp.isObject()) {
-                    sb.append(",\"skills\":").append(sp.path("skills").toString());
-                    sb.append(",\"jobTitles\":").append(sp.path("jobTitles").toString());
-                    appendJsonField(sb, "yearsExperience", sp.path("yearsExperience"));
-                    appendJsonField(sb, "seniority", sp.path("seniority"));
-                    appendJsonField(sb, "educationLevel", sp.path("educationLevel"));
-                    appendJsonField(sb, "location", sp.path("location"));
-                    appendJsonField(sb, "industry", sp.path("industry"));
-                }
-            } catch (Exception ignored) {}
-
-            // summary tóm tắt (cắt 200 chars)
-            String summaryShort = cp.summary != null ? truncate(cp.summary, 200) : "";
-            sb.append(",\"summary\":\"").append(escapeJsonString(summaryShort)).append("\"");
-            sb.append("}");
-        }
-        sb.append("]");
-        return sb.toString();
-    }
-
-    private void appendJsonField(StringBuilder sb, String fieldName, JsonNode node) {
-        if (node != null && !node.isMissingNode() && !node.isNull()) {
-            sb.append(",\"").append(fieldName).append("\":").append(node.toString());
-        }
-    }
-
-    private List<CvSearchResult> parseAndValidateRankings(
-            JsonNode rootNode,
+    private List<CvSearchResult> rankCandidates(
+            SearchFilters filters,
+            String explicitJobTitle,
             List<CandidateProfile> candidates,
-            int size
+            int page,
+            int size,
+            boolean sortResults
     ) {
-        // Map cvId -> CandidateProfile để tra cứu nhanh
-        Map<Long, CandidateProfile> candidateMap = candidates.stream()
-                .collect(Collectors.toMap(CandidateProfile::cvId, cp -> cp, (a, b) -> a));
+        String targetTitle = explicitJobTitle != null && !explicitJobTitle.isBlank()
+                ? explicitJobTitle
+                : (filters.getTitles() != null && !filters.getTitles().isEmpty() ? filters.getTitles().get(0) : null);
 
-        JsonNode rankings = rootNode.path("rankings");
-        if (!rankings.isArray()) {
-            log.warn("AI trả về JSON thiếu trường 'rankings', fallback");
-            return fallbackRanking(candidates, size);
-        }
+        List<CvSearchResult> allResults = new ArrayList<>();
 
-        List<CvSearchResult> results = new ArrayList<>();
-        for (JsonNode item : rankings) {
-            if (results.size() >= size) break;
+        for (CandidateProfile cp : candidates) {
+            List<String> candSkills = new ArrayList<>();
+            Double candYears = null;
+            String candEdu = null;
+            List<String> candTitles = new ArrayList<>();
+            String candSeniority = null;
+            String candLoc = cp.province();
 
-            Long cvId = item.has("cvId") && item.get("cvId").isNumber()
-                    ? item.get("cvId").asLong() : null;
-
-            // Loại cvId bịa (không có trong danh sách candidates)
-            if (cvId == null || !candidateMap.containsKey(cvId)) {
-                continue;
-            }
-
-            CandidateProfile cp = candidateMap.get(cvId);
-            int matchScore = Math.max(0, Math.min(100,
-                    item.path("matchScore").asInt(0)));
-            String reason = truncate(item.path("reason").asText(""), 300);
-
-            // matchedSkills: chỉ giữ skills có trong profile gốc
-            List<String> matchedSkills = extractMatchedSkills(item.path("matchedSkills"), cp);
-
-            results.add(buildSearchResult(cp, matchScore, reason, matchedSkills));
-        }
-
-        // Sắp xếp theo matchScore giảm dần
-        results.sort(Comparator.comparingInt(CvSearchResult::getMatchScore).reversed());
-        return results;
-    }
-
-    private List<String> extractMatchedSkills(JsonNode skillsNode, CandidateProfile cp) {
-        if (!skillsNode.isArray()) return List.of();
-
-        // Lấy skills từ profile gốc
-        Set<String> profileSkills = new HashSet<>();
-        try {
-            JsonNode parsedData = objectMapper.readTree(cp.parsedDataJson);
-            JsonNode spSkills = parsedData.path("searchProfile").path("skills");
-            if (spSkills.isArray()) {
-                for (JsonNode s : spSkills) {
-                    if (s.isTextual()) {
-                        profileSkills.add(s.asText().toLowerCase());
+            if (cp.parsedDataJson() != null) {
+                try {
+                    JsonNode sp = objectMapper.readTree(cp.parsedDataJson()).path("searchProfile");
+                    if (sp.isObject()) {
+                        if (sp.has("yearsExperience") && sp.get("yearsExperience").isNumber()) {
+                            candYears = sp.get("yearsExperience").asDouble();
+                        }
+                        if (sp.has("educationLevel") && sp.get("educationLevel").isTextual()) {
+                            candEdu = sp.get("educationLevel").asText();
+                        }
+                        if (sp.has("seniority") && sp.get("seniority").isTextual()) {
+                            candSeniority = sp.get("seniority").asText();
+                        }
+                        if (sp.has("location") && sp.get("location").isTextual() && candLoc == null) {
+                            candLoc = sp.get("location").asText();
+                        }
+                        if (sp.path("skills").isArray()) {
+                            for (JsonNode s : sp.path("skills")) {
+                                if (s.isTextual()) candSkills.add(s.asText());
+                            }
+                        }
+                        if (sp.path("jobTitles").isArray()) {
+                            for (JsonNode t : sp.path("jobTitles")) {
+                                if (t.isTextual()) candTitles.add(t.asText());
+                            }
+                        }
                     }
-                }
+                } catch (Exception ignored) {}
             }
-        } catch (Exception ignored) {}
 
-        List<String> matched = new ArrayList<>();
-        for (JsonNode s : skillsNode) {
-            if (s.isTextual()) {
-                String skill = s.asText().trim().toLowerCase();
-                if (!skill.isBlank() && profileSkills.contains(skill)) {
-                    matched.add(skill);
-                }
-            }
+            WeightedMatchingService.MatchResult matchResult = WeightedMatchingService.calculateMatch(
+                    filters.getSkills(),
+                    filters.getMinYears(),
+                    targetTitle,
+                    filters.getEducationLevel(),
+                    filters.getLocation(),
+                    candSkills,
+                    candYears,
+                    candTitles,
+                    cp.headline(),
+                    candEdu,
+                    candLoc,
+                    cp.qualityScore()
+            );
+
+            allResults.add(CvSearchResult.builder()
+                    .cvId(cp.cvId())
+                    .candidateId(cp.candidateId())
+                    .fullName(cp.fullName())
+                    .headline(cp.headline())
+                    .avatarUrl(cp.avatarUrl())
+                    .province(cp.province())
+                    .yearsExperience(candYears)
+                    .seniority(candSeniority)
+                    .qualityScore(cp.qualityScore())
+                    .matchScore(matchResult.matchScore())
+                    .reason(matchResult.reason())
+                    .matchedSkills(matchResult.matchedSkills())
+                    .allSkills(candSkills)
+                    .summary(cp.summary())
+                    .build());
         }
-        return matched;
+
+        // Sắp xếp: matchScore DESC -> qualityScore DESC -> cvId DESC (giữ nguyên thứ tự ngẫu nhiên khi không có bộ lọc)
+        if (sortResults) {
+            allResults.sort(Comparator.comparingInt(CvSearchResult::getMatchScore).reversed()
+                    .thenComparing(Comparator.comparing(CvSearchResult::getQualityScore, Comparator.nullsLast(Comparator.reverseOrder())))
+                    .thenComparing(Comparator.comparing(CvSearchResult::getCvId, Comparator.nullsLast(Comparator.reverseOrder()))));
+        }
+
+        int fromIndex = Math.min(page * size, allResults.size());
+        int toIndex = Math.min(fromIndex + size, allResults.size());
+
+        return allResults.subList(fromIndex, toIndex);
     }
 
-    /**
-     * Fallback xếp hạng theo qualityScore khi AI lỗi.
-     */
-    List<CvSearchResult> fallbackRanking(List<CandidateProfile> candidates, int size) {
-        return candidates.stream()
-                .sorted(Comparator.comparing(
-                        CandidateProfile::qualityScore,
-                        Comparator.nullsLast(Comparator.reverseOrder())))
-                .limit(size)
-                .map(cp -> {
-                    int score = cp.qualityScore != null ? cp.qualityScore.intValue() : 0;
-                    return buildSearchResult(cp, score, "Xếp hạng theo điểm chất lượng CV", List.of());
-                })
-                .toList();
-    }
-
-    private CvSearchResult buildSearchResult(
-            CandidateProfile cp,
-            int matchScore,
-            String reason,
-            List<String> matchedSkills
-    ) {
-        // Trích xuất thông tin từ searchProfile
-        Double yearsExperience = null;
-        String seniority = null;
-        List<String> allSkills = List.of();
-
+    private String computeCacheKey(SearchFilters filters, int page, int size) {
+        String raw = String.format("%s|%s|%s|%s|%s|%s|%d|%d",
+                filters.getIndustry(),
+                filters.getTitles(),
+                filters.getSkills(),
+                filters.getMinYears(),
+                filters.getEducationLevel(),
+                filters.getLocation(),
+                page,
+                size);
         try {
-            JsonNode parsedData = objectMapper.readTree(cp.parsedDataJson);
-            JsonNode sp = parsedData.path("searchProfile");
-            if (sp.isObject()) {
-                if (sp.has("yearsExperience") && sp.get("yearsExperience").isNumber()) {
-                    yearsExperience = sp.get("yearsExperience").asDouble();
-                }
-                if (sp.has("seniority") && sp.get("seniority").isTextual()) {
-                    seniority = sp.get("seniority").asText();
-                }
-                if (sp.path("skills").isArray()) {
-                    List<String> skills = new ArrayList<>();
-                    for (JsonNode s : sp.path("skills")) {
-                        if (s.isTextual()) skills.add(s.asText());
-                    }
-                    allSkills = skills;
-                }
-            }
-        } catch (Exception ignored) {}
-
-        return CvSearchResult.builder()
-                .cvId(cp.cvId)
-                .candidateId(cp.candidateId)
-                .fullName(cp.fullName)
-                .headline(cp.headline)
-                .avatarUrl(cp.avatarUrl)
-                .province(cp.province)
-                .yearsExperience(yearsExperience)
-                .seniority(seniority)
-                .qualityScore(cp.qualityScore)
-                .matchScore(matchScore)
-                .reason(reason)
-                .matchedSkills(matchedSkills)
-                .allSkills(allSkills)
-                .summary(cp.summary)
-                .build();
-    }
-
-    // ============================================================
-    // Cache cleanup
-    // ============================================================
-
-    @Scheduled(fixedRate = 60_000)
-    void cleanExpiredCache() {
-        long now = System.currentTimeMillis();
-        int before = cache.size();
-        cache.entrySet().removeIf(e -> now - e.getValue().timestamp > CACHE_TTL_MS);
-        int removed = before - cache.size();
-        if (removed > 0) {
-            log.debug("CV Search cache cleanup: removed {} expired entries", removed);
-        }
-    }
-
-    // ============================================================
-    // Utility methods
-    // ============================================================
-
-    String normalizeQuery(String query) {
-        if (query == null) return "";
-        String trimmed = query.trim();
-        if (trimmed.length() > 300) {
-            trimmed = trimmed.substring(0, 300);
-        }
-        return trimmed;
-    }
-
-    private String computeCacheKey(String normalizedQuery, int size) {
-        String input = normalizedQuery.toLowerCase() + "|" + size;
-        try {
-            var md = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] hash = md.digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(raw.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hexString = new StringBuilder();
             for (byte b : hash) {
-                sb.append(String.format("%02x", b));
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) hexString.append('0');
+                hexString.append(hex);
             }
-            return sb.toString();
+            return hexString.toString();
         } catch (Exception e) {
-            return input.hashCode() + "_" + size;
+            return raw;
         }
-    }
-
-    private String getTextOrNull(JsonNode node, String field) {
-        if (node == null || !node.has(field)) return null;
-        JsonNode child = node.get(field);
-        if (child.isNull() || !child.isTextual()) return null;
-        String text = child.asText().trim();
-        return text.isBlank() ? null : text;
-    }
-
-    private Double getDoubleOrNull(JsonNode node, String field) {
-        if (node == null || !node.has(field)) return null;
-        JsonNode child = node.get(field);
-        if (child.isNull()) return null;
-        if (child.isNumber()) return child.asDouble();
-        return null;
-    }
-
-    private Double clampDouble(Double value, double min, double max) {
-        if (value == null) return null;
-        return Math.max(min, Math.min(max, value));
-    }
-
-    private List<String> getStringList(JsonNode node, String field, int maxItems, int maxItemLen) {
-        if (node == null || !node.has(field) || !node.get(field).isArray()) {
-            return new ArrayList<>();
-        }
-        List<String> result = new ArrayList<>();
-        for (JsonNode item : node.get(field)) {
-            if (result.size() >= maxItems) break;
-            if (item.isTextual() && !item.asText().isBlank()) {
-                String text = truncate(item.asText().trim(), maxItemLen);
-                if (text != null && !text.isBlank()) {
-                    result.add(text);
-                }
-            }
-        }
-        return result;
-    }
-
-    private String truncate(String text, int maxLen) {
-        if (text == null) return null;
-        String trimmed = text.trim();
-        if (trimmed.length() <= maxLen) return trimmed;
-        return trimmed.substring(0, maxLen).trim();
-    }
-
-    private String escapeJsonString(String input) {
-        if (input == null) return "";
-        return input.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
     }
 
     private Long toLong(Object obj) {
@@ -704,4 +548,3 @@ public class CvSearchService {
         try { return new BigDecimal(obj.toString()); } catch (Exception e) { return null; }
     }
 }
-

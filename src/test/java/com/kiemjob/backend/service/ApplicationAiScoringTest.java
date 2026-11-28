@@ -1,18 +1,13 @@
 package com.kiemjob.backend.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.kiemjob.backend.ai.util.AiTextSanitizer;
-import com.kiemjob.backend.ai.util.JsonResponseParser;
-import com.kiemjob.backend.ai.util.PdfTextExtractor;
-import com.kiemjob.backend.ai.util.PromptTemplates;
-import com.kiemjob.backend.config.ai.GroqProperties;
 import com.kiemjob.backend.dto.application.ApplicationAiScoreResponse;
 import com.kiemjob.backend.entity.*;
 import com.kiemjob.backend.repository.*;
-import com.kiemjob.backend.security.AiRateLimiter;
 import com.kiemjob.backend.security.CurrentUserService;
-import com.kiemjob.backend.service.ai.GroqClient;
 import com.kiemjob.backend.service.ai.cache.ApplicationAiScoreCache;
+import com.kiemjob.backend.service.cvparser.ExperienceParser;
+import com.kiemjob.backend.service.cvparser.RuleBasedCvAnalysisService;
+import com.kiemjob.backend.service.cvparser.RuleBasedScoringEngine;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -20,13 +15,13 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
-import software.amazon.awssdk.services.s3.S3Client;
+import org.springframework.web.server.ResponseStatusException;
 
-import java.util.Collections;
-import java.util.List;
-import java.util.Optional;
+import java.math.BigDecimal;
+import java.util.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -39,261 +34,161 @@ class ApplicationAiScoringTest {
     @Mock
     private CvRepository cvRepository;
     @Mock
-    private CvCareerObjectiveRepository cvCareerObjectiveRepository;
-    @Mock
-    private CvSkillGroupRepository cvSkillGroupRepository;
-    @Mock
-    private CvWorkExperienceRepository cvWorkExperienceRepository;
-    @Mock
-    private CvEducationRepository cvEducationRepository;
-    @Mock
-    private CvProjectRepository cvProjectRepository;
-    @Mock
-    private CvCertificateRepository cvCertificateRepository;
-    @Mock
-    private CvAwardRepository cvAwardRepository;
-    @Mock
-    private CvHobbyRepository cvHobbyRepository;
-    @Mock
-    private CvMoreRepository cvMoreRepository;
-    @Mock
-    private CandidateLinkRepository candidateLinkRepository;
-    @Mock
-    private CvPdfFileRepository cvPdfFileRepository;
-    @Mock
-    private JobPostRepository jobPostRepository;
-    @Mock
     private ApplicationRepository applicationRepository;
-    @Mock
-    private JobDetailRepository jobDetailRepository;
-    @Mock
-    private JobPostSpecializationRepository jobPostSpecializationRepository;
     @Mock
     private JobSkillRepository jobSkillRepository;
     @Mock
-    private GroqProperties groqProperties;
+    private JobPostSpecializationRepository jobPostSpecializationRepository;
     @Mock
-    private S3Client s3Client;
-    @Mock
-    private PdfTextExtractor pdfTextExtractor;
-    @Mock
-    private PromptTemplates promptTemplates;
-    @Mock
-    private GroqClient groqClient;
-    @Mock
-    private AiRateLimiter aiRateLimiter;
+    private ApplicationAiScoreCache aiScoreCache;
     @Mock
     private CurrentUserService currentUserService;
     @Mock
     private CvOwnershipService cvOwnershipService;
+    @Mock
+    private RuleBasedCvAnalysisService ruleBasedCvAnalysisService;
+    @Mock
+    private com.kiemjob.backend.service.ai.PythonCvCheckClient pythonCvCheckClient;
+    @Mock
+    private com.fasterxml.jackson.databind.ObjectMapper objectMapper;
 
-    private ObjectMapper objectMapper = new ObjectMapper();
-    private JsonResponseParser jsonResponseParser;
-    private ApplicationAiScoreCache aiScoreCache;
     private CvAnalysisService cvAnalysisService;
 
     private Application sampleApp;
     private JobPost sampleJob;
     private Cv sampleCv;
     private Company sampleCompany;
+    private Recruiter sampleRecruiter;
 
     @BeforeEach
     void setUp() {
-        jsonResponseParser = new JsonResponseParser(objectMapper);
-        aiScoreCache = new ApplicationAiScoreCache(); // Dùng cache thực tế trong bộ nhớ để test hành vi cache
-
         cvAnalysisService = new CvAnalysisService(
                 analysisRepository,
                 cvRepository,
-                cvCareerObjectiveRepository,
-                cvSkillGroupRepository,
-                cvWorkExperienceRepository,
-                cvEducationRepository,
-                cvProjectRepository,
-                cvCertificateRepository,
-                cvAwardRepository,
-                cvHobbyRepository,
-                cvMoreRepository,
-                candidateLinkRepository,
-                cvPdfFileRepository,
-                jobPostRepository,
                 applicationRepository,
-                jobDetailRepository,
-                jobPostSpecializationRepository,
                 jobSkillRepository,
+                jobPostSpecializationRepository,
                 aiScoreCache,
-                groqProperties,
-                s3Client,
-                pdfTextExtractor,
-                promptTemplates,
-                groqClient,
-                jsonResponseParser,
-                aiRateLimiter,
                 currentUserService,
                 cvOwnershipService,
+                ruleBasedCvAnalysisService,
+                pythonCvCheckClient,
                 objectMapper
         );
 
         sampleCompany = new Company();
         ReflectionTestUtils.setField(sampleCompany, "id", 100L);
+        sampleCompany.setName("Tech Corp");
 
         sampleJob = new JobPost();
-        sampleJob.setId(10L);
-        sampleJob.setTitle("Senior Java Developer");
-        sampleJob.setEducationalRequirement("Đại học chuyên ngành CNTT");
+        sampleJob.setId(200L);
+        sampleJob.setTitle("Backend Java Developer");
         sampleJob.setCompany(sampleCompany);
+        sampleJob.setEducationalRequirement("Đại học");
+
+        Candidate candidate = new Candidate();
+        ReflectionTestUtils.setField(candidate, "id", 300L);
+        candidate.setFullname("Nguyễn Văn An");
 
         sampleCv = new Cv();
-        sampleCv.setId(100L);
-        sampleCv.setTitle("CV Nguyễn Văn A");
+        sampleCv.setId(400L);
+        sampleCv.setTitle("Java Developer CV");
+        sampleCv.setCandidate(candidate);
 
         sampleApp = new Application();
-        sampleApp.setId(500L);
+        sampleApp.setId(1L);
         sampleApp.setJobPost(sampleJob);
         sampleApp.setCv(sampleCv);
 
-        // Mặc định cho phép admin để bypass kiểm tra quyền recruiter
-        lenient().when(currentUserService.isAdmin()).thenReturn(true);
+        sampleRecruiter = new Recruiter();
+        ReflectionTestUtils.setField(sampleRecruiter, "id", 500L);
+        sampleRecruiter.setCompanyId(100L);
     }
 
     @Test
-    @DisplayName("Tính điểm tổng do code tính với bài post có yêu cầu học vấn (50% skill, 35% exp, 15% edu)")
-    void scoreApplicationAgainstJob_withEducationRequirement_calculatesCorrectWeights() {
-        CvSkillGroup sg = new CvSkillGroup();
-        sg.setTitle("Backend");
-        sg.setContent("Java, Spring Boot, PostgreSQL, Docker, Microservices với 5 năm kinh nghiệm thực tế.");
-        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(100L)).thenReturn(Optional.empty());
-        when(cvSkillGroupRepository.findAllByCvIdOrderByDisplayOrderAscIdAsc(100L)).thenReturn(List.of(sg));
+    @DisplayName("Ném NOT_FOUND khi không tìm thấy đơn ứng tuyển")
+    void shouldThrowNotFoundWhenApplicationDoesNotExist() {
+        when(applicationRepository.findById(999L)).thenReturn(Optional.empty());
 
-        when(applicationRepository.findById(500L)).thenReturn(Optional.of(sampleApp));
-
-        when(promptTemplates.render(eq("cv-vs-job-system"), any(java.util.Map.class))).thenReturn("System prompt");
-        when(promptTemplates.render(eq("cv-vs-job-user"), any(java.util.Map.class))).thenReturn("User prompt");
-        when(groqProperties.getModel()).thenReturn("llama-3.3-70b-versatile");
-
-        // AI trả về: skill=80, exp=70, edu=60; không thiếu kỹ năng
-        String aiJson = """
-                {
-                  "skillMatchScore": 80,
-                  "experienceScore": 70,
-                  "educationScore": 60,
-                  "matchedSkills": ["Java", "Spring Boot"],
-                  "missingSkills": [],
-                  "strengths": [{"point": "Vững Spring Boot", "evidenceQuote": "Spring Boot 5 năm"}],
-                  "gaps": [],
-                  "summary": "Ứng viên phù hợp vị trí."
-                }
-                """;
-        when(groqClient.generateJson(any(), any())).thenReturn(aiJson);
-
-        ApplicationAiScoreResponse result = cvAnalysisService.scoreApplicationAgainstJob(500L);
-
-        // Expected: (80 * 0.50) + (70 * 0.35) + (60 * 0.15) = 40 + 24.5 + 9 = 73.5 -> round = 74
-        assertThat(result.getStatus()).isEqualTo("SUCCESS");
-        assertThat(result.getOverallScore()).isEqualTo(74);
-        assertThat(result.getSkillScore()).isEqualTo(80);
-        assertThat(result.getExperienceScore()).isEqualTo(70);
-        assertThat(result.getEducationScore()).isEqualTo(60);
-        assertThat(result.isCached()).isFalse();
-
-        // Lần gọi thứ 2 với cùng dữ liệu -> lấy từ cache trong bộ nhớ (cached = true, không gọi lại Groq)
-        ApplicationAiScoreResponse cachedResult = cvAnalysisService.scoreApplicationAgainstJob(500L);
-        assertThat(cachedResult.isCached()).isTrue();
-        assertThat(cachedResult.getOverallScore()).isEqualTo(74);
-        verify(groqClient, times(1)).generateJson(any(), any());
+        assertThatThrownBy(() -> cvAnalysisService.scoreApplicationAgainstJob(999L))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("Không tìm thấy hồ sơ ứng tuyển");
     }
 
     @Test
-    @DisplayName("Bài post không yêu cầu học vấn: phân bổ lại trọng số cho skill và exp (không phạt oan học vấn)")
-    void scoreApplicationAgainstJob_noEducationRequirement_redistributesWeights() {
-        sampleJob.setEducationalRequirement("Không yêu cầu");
+    @DisplayName("Ném FORBIDDEN khi recruiter khác công ty cố chấm điểm")
+    void shouldThrowForbiddenWhenRecruiterBelongsToDifferentCompany() {
+        when(applicationRepository.findById(1L)).thenReturn(Optional.of(sampleApp));
+        when(currentUserService.isAdmin()).thenReturn(false);
 
-        CvSkillGroup sg = new CvSkillGroup();
-        sg.setTitle("Backend");
-        sg.setContent("Java, Spring Boot, PostgreSQL, Docker, Microservices với 5 năm kinh nghiệm thực tế.");
-        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(100L)).thenReturn(Optional.empty());
-        when(cvSkillGroupRepository.findAllByCvIdOrderByDisplayOrderAscIdAsc(100L)).thenReturn(List.of(sg));
+        Recruiter otherRecruiter = new Recruiter();
+        ReflectionTestUtils.setField(otherRecruiter, "id", 999L);
+        otherRecruiter.setCompanyId(999L); // khác companyId 100L
+        when(currentUserService.requireRecruiter()).thenReturn(otherRecruiter);
 
-        when(applicationRepository.findById(500L)).thenReturn(Optional.of(sampleApp));
-
-        when(promptTemplates.render(eq("cv-vs-job-system"), any(java.util.Map.class))).thenReturn("System prompt");
-        when(promptTemplates.render(eq("cv-vs-job-user"), any(java.util.Map.class))).thenReturn("User prompt");
-        when(groqProperties.getModel()).thenReturn("llama-3.3-70b-versatile");
-
-        // AI trả về: skill=90, exp=80, edu=null
-        String aiJson = """
-                {
-                  "skillMatchScore": 90,
-                  "experienceScore": 80,
-                  "educationScore": null,
-                  "matchedSkills": ["Java", "Spring Boot"],
-                  "missingSkills": [],
-                  "strengths": [{"point": "Chuyên môn cao", "evidenceQuote": "Java 5 năm"}],
-                  "gaps": [],
-                  "summary": "Ứng viên rất tốt."
-                }
-                """;
-        when(groqClient.generateJson(any(), any())).thenReturn(aiJson);
-
-        ApplicationAiScoreResponse result = cvAnalysisService.scoreApplicationAgainstJob(500L);
-
-        // Expected: weights: skill = 0.50/0.85 = ~0.5882; exp = 0.35/0.85 = ~0.4118
-        // 90 * 0.5882 + 80 * 0.4118 = 52.94 + 32.94 = 85.88 -> round = 86
-        assertThat(result.getStatus()).isEqualTo("SUCCESS");
-        assertThat(result.getOverallScore()).isEqualTo(86);
+        assertThatThrownBy(() -> cvAnalysisService.scoreApplicationAgainstJob(1L))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("không có quyền");
     }
 
     @Test
-    @DisplayName("CV không trích xuất được text (PDF scan/ảnh hoặc rỗng) -> NO_TEXT (không gán 0 điểm, không cache)")
-    void scoreApplicationAgainstJob_noText_setsNoTextStatus() {
-        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(100L)).thenReturn(Optional.empty());
-        when(applicationRepository.findById(500L)).thenReturn(Optional.of(sampleApp));
+    @DisplayName("Trả về trạng thái NO_TEXT khi CV không trích xuất được văn bản")
+    void shouldReturnNoTextWhenCvTextIsEmpty() {
+        when(applicationRepository.findById(1L)).thenReturn(Optional.of(sampleApp));
+        when(currentUserService.isAdmin()).thenReturn(true);
+        when(ruleBasedCvAnalysisService.extractCvText(400L, sampleCv)).thenReturn("");
 
-        ApplicationAiScoreResponse result = cvAnalysisService.scoreApplicationAgainstJob(500L);
+        ApplicationAiScoreResponse response = cvAnalysisService.scoreApplicationAgainstJob(1L);
 
-        assertThat(result.getStatus()).isEqualTo("NO_TEXT");
-        assertThat(result.getOverallScore()).isNull();
-        assertThat(result.isCached()).isFalse();
-        assertThat(aiScoreCache.size()).isEqualTo(0);
-        verifyNoInteractions(groqClient);
+        assertThat(response.getStatus()).isEqualTo("NO_TEXT");
+        assertThat(response.getSummary()).contains("Không trích xuất được văn bản");
     }
 
     @Test
-    @DisplayName("AI trả về JSON hỏng -> FAILED (không gán 0 điểm, không cache)")
-    void scoreApplicationAgainstJob_malformedJson_setsFailedStatus() {
-        CvSkillGroup sg = new CvSkillGroup();
-        sg.setTitle("Backend");
-        sg.setContent("Java, Spring Boot, PostgreSQL, Docker, Microservices với 5 năm kinh nghiệm thực tế.");
-        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(100L)).thenReturn(Optional.empty());
-        when(cvSkillGroupRepository.findAllByCvIdOrderByDisplayOrderAscIdAsc(100L)).thenReturn(List.of(sg));
+    @DisplayName("Chấm điểm thành công bằng Rule-based và Weighted Matching")
+    void shouldScoreSuccessfullyWithRuleBasedEngine() {
+        when(applicationRepository.findById(1L)).thenReturn(Optional.of(sampleApp));
+        when(currentUserService.isAdmin()).thenReturn(true);
 
-        when(applicationRepository.findById(500L)).thenReturn(Optional.of(sampleApp));
+        String cvText = "Ứng viên có 5 năm kinh nghiệm lập trình Java, Spring Boot, PostgreSQL.";
+        when(ruleBasedCvAnalysisService.extractCvText(400L, sampleCv)).thenReturn(cvText);
 
-        when(promptTemplates.render(eq("cv-vs-job-system"), any(java.util.Map.class))).thenReturn("System prompt");
-        when(promptTemplates.render(eq("cv-vs-job-user"), any(java.util.Map.class))).thenReturn("User prompt");
-        when(groqClient.generateJson(any(), any())).thenReturn("INVALID NON JSON TEXT HERE");
+        RuleBasedScoringEngine.ScoringResult scoringResult = new RuleBasedScoringEngine.ScoringResult(
+                BigDecimal.valueOf(85), "CV tốt", 85, 80, 90, 85
+        );
+        RuleBasedCvAnalysisService.ParsedCvResult parsedCv = new RuleBasedCvAnalysisService.ParsedCvResult(
+                List.of("java", "spring boot", "postgresql"),
+                new ExperienceParser.ExperienceResult(5.0, true, "5 năm kinh nghiệm"),
+                5.0,
+                "dai_hoc",
+                List.of("backend developer"),
+                "senior",
+                "hà nội",
+                "it",
+                "Ứng viên Backend có 5 năm kinh nghiệm",
+                scoringResult,
+                null
+        );
+        when(ruleBasedCvAnalysisService.parseCvText(eq(cvText), eq("Nguyễn Văn An"))).thenReturn(parsedCv);
 
-        ApplicationAiScoreResponse result = cvAnalysisService.scoreApplicationAgainstJob(500L);
+        // Mock job skills
+        Skill skill1 = new Skill();
+        skill1.setName("Java");
+        JobSkill js1 = new JobSkill();
+        js1.setSkill(skill1);
 
-        assertThat(result.getStatus()).isEqualTo("FAILED");
-        assertThat(result.getOverallScore()).isNull();
-        assertThat(result.isCached()).isFalse();
-        assertThat(aiScoreCache.size()).isEqualTo(0);
-    }
+        Skill skill2 = new Skill();
+        skill2.setName("Spring Boot");
+        JobSkill js2 = new JobSkill();
+        js2.setSkill(skill2);
 
-    @Test
-    @DisplayName("Kiểm tra che PII và bảo toàn đoạn văn khi strip HTML")
-    void piiMaskingAndHtmlStripping_worksCorrectly() {
-        String originalCv = "Ứng viên: Nguyen Van A, email: nguyenvana@gmail.com, sđt: 0987654321, tai Ha Noi.";
-        String masked = AiTextSanitizer.maskPii(originalCv);
-        assertThat(masked).doesNotContain("nguyenvana@gmail.com");
-        assertThat(masked).doesNotContain("0987654321");
-        assertThat(masked).contains("[EMAIL]");
-        assertThat(masked).contains("[PHONE]");
+        when(jobSkillRepository.findByJobPost_IdOrderByIdAsc(200L)).thenReturn(List.of(js1, js2));
 
-        String htmlJob = "<p>Mô tả 1</p><p>Mô tả 2<br/>Dòng tiếp theo</p><ul><li>Ý 1</li><li>Ý 2</li></ul>";
-        String clean = AiTextSanitizer.stripHtmlPreservingBreaks(htmlJob);
-        assertThat(clean).doesNotContain("<p>").doesNotContain("</p>").doesNotContain("<li>");
-        assertThat(clean).contains("\n");
+        ApplicationAiScoreResponse response = cvAnalysisService.scoreApplicationAgainstJob(1L);
+
+        assertThat(response.getStatus()).isEqualTo("SUCCESS");
+        assertThat(response.getOverallScore()).isGreaterThan(0);
+        assertThat(response.getMatchedSkills()).contains("java", "spring boot");
+        assertThat(response.getModel()).isEqualTo("rule-based-weighted");
     }
 }

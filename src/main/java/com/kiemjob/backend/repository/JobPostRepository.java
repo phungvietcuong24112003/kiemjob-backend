@@ -24,6 +24,9 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
     @EntityGraph(attributePaths = {"company", "category", "postedBy"})
     Page<JobPost> findAll(Specification<JobPost> spec, Pageable pageable);
 
+    @EntityGraph(attributePaths = {"company", "category", "postedBy"})
+    List<JobPost> findByIdIn(java.util.Collection<Long> ids);
+
     @Query("""
         SELECT j FROM JobPost j
         WHERE (:status IS NULL OR j.status = :status)
@@ -51,8 +54,12 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
     }
 
     @Query(value = """
-        SELECT DISTINCT title FROM job_posts
-        WHERE status = 'open' AND LOWER(title) LIKE LOWER(CONCAT('%', :query, '%'))
+        SELECT DISTINCT jp.title FROM job_posts jp
+        JOIN companies c ON c.id = jp.company_id
+        WHERE jp.status = 'open'
+          AND jp.moderation_status = 'APPROVED'
+          AND c.status = 'approved'
+          AND LOWER(jp.title) LIKE LOWER(CONCAT('%', :query, '%'))
         LIMIT :limit
         """, nativeQuery = true)
     List<String> findDistinctTitlesMatching(@Param("query") String query, @Param("limit") int limit);
@@ -73,6 +80,7 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
     @Query("""
         SELECT j FROM JobPost j
         WHERE j.status = 'open'
+          AND j.company.status = 'approved'
           AND j.moderationStatus = 'APPROVED'
           AND j.isFeatured = true
           AND (j.featuredUntil IS NULL OR j.featuredUntil > CURRENT_TIMESTAMP)
@@ -152,6 +160,27 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
     @Modifying(clearAutomatically = true)
     @Query("UPDATE JobPost j SET j.featuredReminderSent = true WHERE j.id IN :ids")
     int markFeaturedRemindersSent(@Param("ids") List<Long> ids);
+
+    @Modifying(clearAutomatically = true)
+    @Query("""
+        UPDATE JobPost j
+        SET j.status = 'closed',
+            j.isFeatured = false,
+            j.featuredUntil = null
+        WHERE j.company.id = :companyId
+          AND j.status IN ('open', 'draft')
+        """)
+    int closeActiveAndDraftJobsByCompanyId(@Param("companyId") Long companyId);
+
+    @Modifying(clearAutomatically = true)
+    @Query("""
+        UPDATE JobPost j
+        SET j.isFeatured = false,
+            j.featuredUntil = null
+        WHERE j.company.id = :companyId
+          AND (j.isFeatured = true OR j.featuredUntil IS NOT NULL)
+        """)
+    int clearFeaturedForCompanyJobs(@Param("companyId") Long companyId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT j FROM JobPost j WHERE j.id = :id")

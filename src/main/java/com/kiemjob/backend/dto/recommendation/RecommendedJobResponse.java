@@ -33,6 +33,7 @@ public class RecommendedJobResponse extends JobPostResponse {
         response.setCompanyId(base.getCompanyId());
         response.setCompanyName(base.getCompanyName());
         response.setCompanyLogo(base.getCompanyLogo());
+        response.setCompanyMembershipTier(base.getCompanyMembershipTier());
         response.setCategoryId(base.getCategoryId());
         response.setCategoryName(base.getCategoryName());
         response.setPostedById(base.getPostedById());

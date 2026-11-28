@@ -102,7 +102,11 @@ public class JobPostingOrderService {
         }
 
         // 1. Khóa Company
-        companyRepository.findByIdWithLock(companyId);
+        Company company = companyRepository.findByIdWithLock(companyId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy công ty #" + companyId));
+        if (company.isDeleted()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, CompanyService.DELETED_COMPANY_FORBIDDEN_MSG);
+        }
 
         // 2. Khóa JobPost
         JobPost jobPost = jobPostRepository.findByIdWithLock(jobId)

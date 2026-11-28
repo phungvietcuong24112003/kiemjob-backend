@@ -6,6 +6,8 @@ import com.kiemjob.backend.repository.ProvinceRepository;
 
 import lombok.RequiredArgsConstructor;
 
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -21,6 +23,7 @@ public class ProvinceService {
     private final ProvinceRepository provinceRepository;
 
     // Lấy danh sách
+    @Cacheable(value = "provinces", key = "'all'")
     @Transactional(readOnly = true)
     public List<Province> getAllProvinces() {
         return provinceRepository.findAllByOrderByNameAsc();
@@ -33,6 +36,7 @@ public class ProvinceService {
     }
 
     // Thêm mới
+    @CacheEvict(value = "provinces", allEntries = true)
     @Transactional
     public Province createProvince(ProvinceRequest request) {
         String name = normalizeName(request.getName());
@@ -59,6 +63,7 @@ public class ProvinceService {
     }
 
     // Cập nhật
+    @CacheEvict(value = "provinces", allEntries = true)
     @Transactional
     public Province updateProvince(Long id, ProvinceRequest request) {
         Province province = findProvince(id);
@@ -84,6 +89,7 @@ public class ProvinceService {
     }
 
     // Xóa
+    @CacheEvict(value = "provinces", allEntries = true)
     @Transactional
     public void deleteProvince(Long id) {
         Province province = findProvince(id);

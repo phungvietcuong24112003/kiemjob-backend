@@ -660,4 +660,100 @@ class JobPostServiceTest {
         assertNotNull(resp.getApplicationDeadline());
         assertEquals(LocalDate.now().plusDays(30), resp.getApplicationDeadline());
     }
+
+    @Test
+    void create_withRequiredSkills_normalizesDeduplicatesAndLimitsTo15() {
+        var adminAuth = new UsernamePasswordAuthenticationToken(
+                "admin@example.com",
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+        );
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+
+        JobPostRequest req = new JobPostRequest();
+        req.setCompanyId(1L);
+        req.setPostedById(10L);
+        req.setCategoryId(2L);
+        req.setTitle("Backend Developer");
+        req.setWorkingMode("onsite");
+        req.setRequiredSkills(List.of("  Java  ", "java", "  Spring   Boot ", "", "PostgreSQL"));
+
+        when(jobsCategoryRepository.findById(2L)).thenReturn(Optional.of(testCategory));
+        when(companyRepository.findById(1L)).thenReturn(Optional.of(testCompany));
+        when(recruiterRepository.findById(10L)).thenReturn(Optional.of(testRecruiter));
+        when(jobPostRepository.saveAndFlush(any(JobPost.class))).thenAnswer(invocation -> {
+            JobPost post = invocation.getArgument(0);
+            post.setId(1001L);
+            return post;
+        });
+
+        JobPostResponse resp = jobPostService.create(req);
+        assertEquals(List.of("Java", "Spring Boot", "PostgreSQL"), resp.getRequiredSkills());
+    }
+
+    @Test
+    void update_withoutRequiredSkills_preservesExistingSkills() {
+        var adminAuth = new UsernamePasswordAuthenticationToken(
+                "admin@example.com",
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+        );
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+
+        JobPost existing = new JobPost();
+        existing.setId(500L);
+        existing.setCompany(testCompany);
+        existing.setCategory(testCategory);
+        existing.setPostedBy(testRecruiter);
+        existing.setStatus("open");
+        existing.setRequiredSkills(new java.util.ArrayList<>(List.of("Java", "Spring Boot")));
+
+        JobPostRequest req = new JobPostRequest();
+        req.setCategoryId(2L);
+        req.setTitle("Backend Developer Updated");
+        req.setWorkingMode("remote");
+        req.setRequiredSkills(null); // Không gửi trường này
+
+        when(jobPostRepository.findById(500L)).thenReturn(Optional.of(existing));
+        when(jobsCategoryRepository.findById(2L)).thenReturn(Optional.of(testCategory));
+        when(jobPostRepository.saveAndFlush(any(JobPost.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(jobAddressService.getByJobPostId(500L)).thenReturn(List.of());
+        when(jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(500L)).thenReturn(Optional.empty());
+
+        JobPostResponse resp = jobPostService.update(500L, req);
+        assertEquals(List.of("Java", "Spring Boot"), resp.getRequiredSkills());
+    }
+
+    @Test
+    void update_withEmptyRequiredSkills_clearsExistingSkills() {
+        var adminAuth = new UsernamePasswordAuthenticationToken(
+                "admin@example.com",
+                null,
+                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+        );
+        SecurityContextHolder.getContext().setAuthentication(adminAuth);
+
+        JobPost existing = new JobPost();
+        existing.setId(501L);
+        existing.setCompany(testCompany);
+        existing.setCategory(testCategory);
+        existing.setPostedBy(testRecruiter);
+        existing.setStatus("open");
+        existing.setRequiredSkills(new java.util.ArrayList<>(List.of("Java", "Spring Boot")));
+
+        JobPostRequest req = new JobPostRequest();
+        req.setCategoryId(2L);
+        req.setTitle("Backend Developer Cleared");
+        req.setWorkingMode("remote");
+        req.setRequiredSkills(List.of()); // Gửi mảng rỗng -> xóa hết
+
+        when(jobPostRepository.findById(501L)).thenReturn(Optional.of(existing));
+        when(jobsCategoryRepository.findById(2L)).thenReturn(Optional.of(testCategory));
+        when(jobPostRepository.saveAndFlush(any(JobPost.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(jobAddressService.getByJobPostId(501L)).thenReturn(List.of());
+        when(jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(501L)).thenReturn(Optional.empty());
+
+        JobPostResponse resp = jobPostService.update(501L, req);
+        assertTrue(resp.getRequiredSkills().isEmpty());
+    }
 }

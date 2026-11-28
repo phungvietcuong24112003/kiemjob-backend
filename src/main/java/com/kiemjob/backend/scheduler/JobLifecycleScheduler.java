@@ -38,45 +38,21 @@ public class JobLifecycleScheduler {
     private final com.kiemjob.backend.service.JobExpirationService jobExpirationService;
     private final com.kiemjob.backend.service.JobPostingOrderService jobPostingOrderService;
     private final com.kiemjob.backend.service.SearchSuggestionService searchSuggestionService;
+    private final org.springframework.cache.CacheManager cacheManager;
 
     /**
-     * Chạy định kỳ mỗi 5 phút:
-     * Quét và xử lý chuyển trạng thái 'expired' cho các tin PAID có paid_until < now.
-     * Từng tin được xử lý trong transaction độc lập (REQUIRES_NEW) qua JobExpirationService.
+     * (Deprecated) Quét và xử lý hết hạn tin PAID.
+     * Hệ thống đã chuyển sang mô hình 100% tin tuyển dụng miễn phí, thời hạn tin phụ thuộc vào application_deadline.
      */
-    @Scheduled(cron = "${app.scheduler.expire-paid-jobs-cron:0 */5 * * * *}")
-    @SchedulerLock(name = "JobLifecycleScheduler_expirePaidJobs", lockAtLeastFor = "PT2M", lockAtMostFor = "PT10M")
     public int expirePaidJobs() {
-        LocalDateTime now = LocalDateTime.now(VIETNAM_ZONE);
-        List<Long> candidateIds = jobPostRepository.findCandidateExpiredPaidJobIds(
-                now,
-                org.springframework.data.domain.PageRequest.of(0, 100)
-        );
-
-        int count = 0;
-        for (Long jobId : candidateIds) {
-            try {
-                if (jobExpirationService.processExpireSinglePaidJob(jobId, now)) {
-                    count++;
-                }
-            } catch (Exception e) {
-                log.error("Lỗi khi xử lý hết hạn tin trả phí #{}", jobId, e);
-            }
-        }
-        if (count > 0) {
-            log.info("JobLifecycleScheduler: Đã xử lý hết hạn cho {} tin tuyển dụng trả phí", count);
-        }
-        return count;
+        return 0;
     }
 
     /**
-     * Chạy định kỳ mỗi 30 phút:
-     * Quét và tự động hủy các đơn hàng JobPostingOrder ở trạng thái pending quá hạn 48 giờ chưa thanh toán.
+     * (Deprecated) Tự động hủy đơn hàng JobPostingOrder quá hạn 48 giờ chưa thanh toán.
      */
-    @Scheduled(cron = "${app.scheduler.cancel-pending-orders-cron:0 */30 * * * *}")
-    @SchedulerLock(name = "JobLifecycleScheduler_cancelExpiredPendingOrders", lockAtLeastFor = "PT5M", lockAtMostFor = "PT25M")
     public int cancelExpiredPendingOrders() {
-        return jobPostingOrderService.cancelExpiredPendingOrders();
+        return 0;
     }
 
     /**
@@ -110,6 +86,12 @@ public class JobLifecycleScheduler {
         LocalDateTime now = LocalDateTime.now(VIETNAM_ZONE);
         int updated = jobPostRepository.clearExpiredFeaturedStatus(now);
         if (updated > 0) {
+            if (cacheManager != null) {
+                var cache = cacheManager.getCache("featured_jobs");
+                if (cache != null) {
+                    cache.clear();
+                }
+            }
             log.info("JobLifecycleScheduler: Đã tắt cờ nổi bật (isFeatured) cho {} tin tuyển dụng hết hạn (trước {})", updated, now);
         } else {
             log.debug("JobLifecycleScheduler: Không có tin nổi bật nào hết hạn trước {}", now);

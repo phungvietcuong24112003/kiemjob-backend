@@ -33,6 +33,8 @@ public interface CompanyRepository
 
     long countByStatus(String status);
 
+    long countByStatusNot(String status);
+
     // Lọc theo xếp hạng thành viên (membership tier)
     Page<Company> findByMembershipTier(String membershipTier, Pageable pageable);
 

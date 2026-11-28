@@ -38,6 +38,8 @@ public class VnPayService {
     private final CompanyService companyService;
     private final NotificationService notificationService;
     private final CurrentUserService currentUserService;
+    @Autowired(required = false)
+    private org.springframework.cache.CacheManager cacheManager;
 
     @Autowired
     public VnPayService(
@@ -406,6 +408,12 @@ public class VnPayService {
                 job.setFeaturedUntil(newUntil);
                 job.setFeaturedReminderSent(false);
                 jobPostRepository.save(job);
+                if (cacheManager != null) {
+                    var cache = cacheManager.getCache("featured_jobs");
+                    if (cache != null) {
+                        cache.clear();
+                    }
+                }
                 log.info("Activated featured status for job #{} until {}", job.getId(), newUntil);
             }
         } else if ("failed".equals(status)) {

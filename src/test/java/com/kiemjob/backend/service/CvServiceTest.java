@@ -39,7 +39,7 @@ class CvServiceTest {
     private CvPdfFileRepository cvPdfFileRepository;
 
     @Mock
-    private org.springframework.context.ApplicationEventPublisher eventPublisher;
+    private com.kiemjob.backend.service.cvparser.RuleBasedCvAnalysisService ruleBasedCvAnalysisService;
 
     @InjectMocks
     private CvService cvService;
@@ -130,20 +130,18 @@ class CvServiceTest {
                 .id(20L)
                 .candidate(candidate)
                 .title("CV Test")
-                .isPublic(false)
+                .isPublic(true)
                 .build();
 
         when(cvRepository.findByIdAndCandidate_Id(20L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.existsByCvIdAndIsCurrentTrue(20L)).thenReturn(false);
-        when(cvRepository.save(any(Cv.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         CvResponse response = cvService.setPublicStatus(1L, 20L, true);
 
         assertThat(response.getIsPublic()).isTrue();
         assertThat(response.getHasPdf()).isFalse();
         assertThat(response.getIsWebCreated()).isTrue();
-        verify(cvRepository).resetOtherPublicCvs(1L, 20L);
-        verify(cvRepository).save(cv);
+        verify(ruleBasedCvAnalysisService).analyzeAndPublish(1L, 20L);
     }
 
     @Test
@@ -153,19 +151,17 @@ class CvServiceTest {
                 .id(20L)
                 .candidate(candidate)
                 .title("CV PDF Upload")
-                .isPublic(false)
+                .isPublic(true)
                 .build();
 
         when(cvRepository.findByIdAndCandidate_Id(20L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.existsByCvIdAndIsCurrentTrue(20L)).thenReturn(true);
-        when(cvRepository.save(any(Cv.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         CvResponse response = cvService.setPublicStatus(1L, 20L, true);
 
         assertThat(response.getIsPublic()).isTrue();
         assertThat(response.getHasPdf()).isTrue();
-        verify(cvRepository).resetOtherPublicCvs(1L, 20L);
-        verify(cvRepository).save(cv);
+        verify(ruleBasedCvAnalysisService).analyzeAndPublish(1L, 20L);
     }
 
     @Test
@@ -186,5 +182,6 @@ class CvServiceTest {
         assertThat(response.getIsPublic()).isFalse();
         verify(cvRepository, never()).resetOtherPublicCvs(anyLong(), any());
         verify(cvRepository).save(cv);
+        verify(ruleBasedCvAnalysisService, never()).analyzeAndPublish(anyLong(), anyLong());
     }
 }

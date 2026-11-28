@@ -38,6 +38,9 @@ public class StompChannelInterceptor implements ChannelInterceptor {
     private static final String USER_SYSTEM_NOTIFICATION_QUEUE =
             "/user/queue/notifications";
 
+    private static final String USER_CALL_QUEUE =
+            "/user/queue/calls";
+
     private final ConversationService conversationService;
 
     public StompChannelInterceptor(
@@ -126,6 +129,12 @@ public class StompChannelInterceptor implements ChannelInterceptor {
             // Cho phép đăng ký kênh thông báo chuông cho tất cả người dùng hợp lệ
             if (USER_SYSTEM_NOTIFICATION_QUEUE.equals(destination)) {
                 log.info("[STOMP SUBSCRIBE] Người dùng {} đăng ký kênh thông báo chuông {}", principal.getName(), destination);
+                return message;
+            }
+
+            // Cho phép đăng ký kênh sự kiện cuộc gọi video cho tất cả người dùng hợp lệ
+            if (USER_CALL_QUEUE.equals(destination)) {
+                log.info("[STOMP SUBSCRIBE] Người dùng {} đăng ký kênh nhận cuộc gọi {}", principal.getName(), destination);
                 return message;
             }
 

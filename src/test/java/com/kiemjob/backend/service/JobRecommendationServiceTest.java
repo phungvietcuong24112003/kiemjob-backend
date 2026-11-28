@@ -1,8 +1,5 @@
 package com.kiemjob.backend.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.kiemjob.backend.dto.recommendation.RecommendedJobResponse;
 import com.kiemjob.backend.entity.*;
 import com.kiemjob.backend.repository.*;
@@ -24,6 +21,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -48,15 +46,10 @@ class JobRecommendationServiceTest {
     private ApplicationRepository applicationRepository;
 
     @Mock
-    private CvRepository cvRepository;
-
-    @Mock
-    private CvAnalysisRepository cvAnalysisRepository;
+    private CandidateSearchHistoryRepository searchHistoryRepository;
 
     @InjectMocks
     private JobRecommendationService recommendationService;
-
-    private final ObjectMapper objectMapper = new ObjectMapper();
 
     private Candidate candidate;
     private JobPost jobJava;
@@ -66,6 +59,8 @@ class JobRecommendationServiceTest {
 
     @BeforeEach
     void setUp() {
+        ReflectionTestUtils.setField(recommendationService, "searchHistoryRepository", searchHistoryRepository);
+
         company = new Company();
         ReflectionTestUtils.setField(company, "id", 10L);
         company.setName("Tech Corp");
@@ -78,7 +73,7 @@ class JobRecommendationServiceTest {
         candidate = new Candidate();
         ReflectionTestUtils.setField(candidate, "id", 100L);
         candidate.setAccountId(200L);
-        candidate.setProvinceId(1L); // Hà Nội
+        candidate.setProvinceId(1L);
 
         jobJava = new JobPost();
         ReflectionTestUtils.setField(jobJava, "id", 10L);
@@ -104,70 +99,51 @@ class JobRecommendationServiceTest {
     }
 
     @Test
-    @DisplayName("Cold Start: Khách chưa đăng nhập nhận danh sách việc làm với tin nổi bật điểm cao")
-    void getRecommendedJobs_guestUser_coldStart() {
+    @DisplayName("Khách chưa đăng nhập (accountId == null) -> trả về danh sách rỗng")
+    void getRecommendedJobs_guestUser_returnsEmpty() {
+        Page<RecommendedJobResponse> page = recommendationService.getRecommendedJobs(null, PageRequest.of(0, 10));
+
+        assertThat(page.getContent()).isEmpty();
+        verifyNoInteractions(jobPostRepository);
+    }
+
+    @Test
+    @DisplayName("Tài khoản mới chưa có hành vi tương tác hoặc tìm kiếm -> trả về danh sách rỗng")
+    void getRecommendedJobs_newAccountWithoutBehavior_returnsEmpty() {
+        when(candidateRepository.findByAccountId(200L)).thenReturn(Optional.of(candidate));
+        when(applicationRepository.findByCv_Candidate_IdOrderByAppliedAtDesc(100L)).thenReturn(List.of());
+        when(interactionRepository.findTop50ByCandidate_IdOrderByCreatedAtDesc(100L)).thenReturn(List.of());
+        when(searchHistoryRepository.findTop5ByCandidate_IdOrderBySearchedAtDesc(100L)).thenReturn(List.of());
+
+        Page<RecommendedJobResponse> page = recommendationService.getRecommendedJobs(200L, PageRequest.of(0, 10));
+
+        assertThat(page.getContent()).isEmpty();
+        verifyNoInteractions(jobPostRepository);
+    }
+
+    @Test
+    @DisplayName("Hành vi tìm kiếm từ khóa 'Python' -> ưu tiên đề xuất việc làm Python")
+    void getRecommendedJobs_searchHistoryMatchesPythonJob() {
+        when(candidateRepository.findByAccountId(200L)).thenReturn(Optional.of(candidate));
+        when(applicationRepository.findByCv_Candidate_IdOrderByAppliedAtDesc(100L)).thenReturn(List.of());
+        when(interactionRepository.findTop50ByCandidate_IdOrderByCreatedAtDesc(100L)).thenReturn(List.of());
+
+        CandidateSearchHistory history = CandidateSearchHistory.builder()
+                .candidate(candidate)
+                .keyword("Python")
+                .searchedAt(LocalDateTime.now())
+                .build();
+        when(searchHistoryRepository.findTop5ByCandidate_IdOrderBySearchedAtDesc(100L)).thenReturn(List.of(history));
+
         when(jobPostRepository.findOpenJobsForRecommendation(any())).thenReturn(List.of(jobJava, jobPython));
         when(jobAddressRepository.findByJobPost_IdIn(any())).thenReturn(List.of());
         when(jobSkillRepository.findByJobPost_IdIn(any())).thenReturn(List.of());
 
-        Page<RecommendedJobResponse> page = recommendationService.getRecommendedJobs(null, PageRequest.of(0, 10));
-
-        assertThat(page.getContent()).hasSize(2);
-        // Tin nổi bật jobJava (score 90) phải đứng trước jobPython (score 75)
-        assertThat(page.getContent().get(0).getId()).isEqualTo(10L);
-        assertThat(page.getContent().get(0).getMatchScore()).isGreaterThanOrEqualTo(85);
-        assertThat(page.getContent().get(0).getMatchReasons()).contains("Việc làm nổi bật được nhiều ứng viên quan tâm");
-
-        assertThat(page.getContent().get(1).getId()).isEqualTo(20L);
-        assertThat(page.getContent().get(1).getMatchScore()).isEqualTo(75);
-    }
-
-    @Test
-    @DisplayName("Cá nhân hóa: Ứng viên có CV Java được đề xuất việc làm Java với điểm số cao")
-    void getRecommendedJobs_candidateWithCv_matchesJavaJob() {
-        when(candidateRepository.findByAccountId(200L)).thenReturn(Optional.of(candidate));
-        when(applicationRepository.findByCv_Candidate_IdOrderByAppliedAtDesc(100L)).thenReturn(List.of());
-
-        // Mock CV và CvAnalysis
-        Cv cv = Cv.builder().id(500L).candidate(candidate).title("Java CV").build();
-        when(cvRepository.findByCandidate_IdOrderByIdDesc(100L)).thenReturn(List.of(cv));
-
-        ObjectNode parsedData = objectMapper.createObjectNode();
-        ObjectNode searchProfile = parsedData.putObject("searchProfile");
-        ArrayNode jobTitles = searchProfile.putArray("jobTitles");
-        jobTitles.add("Java Developer");
-        jobTitles.add("Backend Engineer");
-        ArrayNode skills = searchProfile.putArray("skills");
-        skills.add("Java");
-        skills.add("Spring Boot");
-        searchProfile.put("seniority", "senior");
-
-        CvAnalysis analysis = CvAnalysis.builder()
-                .id(1L)
-                .cv(cv)
-                .analysisStatus("completed")
-                .parsedData(parsedData)
-                .build();
-        when(cvAnalysisRepository.findByCv_Id(500L)).thenReturn(Optional.of(analysis));
-        when(interactionRepository.findTop50ByCandidate_IdOrderByCreatedAtDesc(100L)).thenReturn(List.of());
-
-        when(jobPostRepository.findOpenJobsForRecommendation(any())).thenReturn(List.of(jobJava, jobPython));
-        when(jobAddressRepository.findByJobPost_IdIn(any())).thenReturn(List.of());
-
-        // Mock Skills cho jobJava
-        Skill javaSkill = Skill.builder().id(1L).name("Java").build();
-        JobSkill js = new JobSkill();
-        js.setJobPost(jobJava);
-        js.setSkill(javaSkill);
-        when(jobSkillRepository.findByJobPost_IdIn(any())).thenReturn(List.of(js));
-
         Page<RecommendedJobResponse> page = recommendationService.getRecommendedJobs(200L, PageRequest.of(0, 10));
 
-        assertThat(page.getContent()).isNotEmpty();
-        RecommendedJobResponse topJob = page.getContent().get(0);
-        assertThat(topJob.getId()).isEqualTo(10L); // Java job
-        assertThat(topJob.getMatchScore()).isGreaterThanOrEqualTo(70);
-        assertThat(topJob.getMatchReasons().stream().anyMatch(r -> r.contains("kỹ năng") || r.contains("vị trí"))).isTrue();
+        assertThat(page.getContent()).hasSize(2);
+        assertThat(page.getContent().get(0).getId()).isEqualTo(20L);
+        assertThat(page.getContent().get(0).getMatchReasons().stream().anyMatch(r -> r.contains("Python"))).isTrue();
     }
 
     @Test
@@ -175,12 +151,18 @@ class JobRecommendationServiceTest {
     void getRecommendedJobs_excludesAlreadyAppliedJobs() {
         when(candidateRepository.findByAccountId(200L)).thenReturn(Optional.of(candidate));
 
-        // Đã nộp hồ sơ vào jobJava (10L)
         Application app = new Application();
         app.setJobPost(jobJava);
         when(applicationRepository.findByCv_Candidate_IdOrderByAppliedAtDesc(100L)).thenReturn(List.of(app));
-        when(cvRepository.findByCandidate_IdOrderByIdDesc(100L)).thenReturn(List.of());
-        when(interactionRepository.findTop50ByCandidate_IdOrderByCreatedAtDesc(100L)).thenReturn(List.of());
+
+        CandidateJobInteraction viewPython = CandidateJobInteraction.builder()
+                .candidate(candidate)
+                .jobPost(jobPython)
+                .actionType("VIEW")
+                .createdAt(LocalDateTime.now())
+                .build();
+        when(interactionRepository.findTop50ByCandidate_IdOrderByCreatedAtDesc(100L)).thenReturn(List.of(viewPython));
+        when(searchHistoryRepository.findTop5ByCandidate_IdOrderBySearchedAtDesc(100L)).thenReturn(List.of());
 
         when(jobPostRepository.findOpenJobsForRecommendation(any())).thenReturn(List.of(jobJava, jobPython));
         when(jobAddressRepository.findByJobPost_IdIn(any())).thenReturn(List.of());
@@ -188,7 +170,6 @@ class JobRecommendationServiceTest {
 
         Page<RecommendedJobResponse> page = recommendationService.getRecommendedJobs(200L, PageRequest.of(0, 10));
 
-        // Chỉ còn jobPython, jobJava đã bị lọc bỏ
         assertThat(page.getContent()).hasSize(1);
         assertThat(page.getContent().get(0).getId()).isEqualTo(20L);
     }

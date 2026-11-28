@@ -3,7 +3,6 @@ package com.kiemjob.backend.service;
 import com.kiemjob.backend.dto.cv.CvPdfResponse;
 import com.kiemjob.backend.dto.cv.CvPdfUploadResponse;
 import com.kiemjob.backend.entity.CvPdfFile;
-import com.kiemjob.backend.event.CvAnalysisRequestedEvent;
 import com.kiemjob.backend.repository.CvPdfFileRepository;
 import com.kiemjob.backend.repository.CvRepository;
 
@@ -11,7 +10,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -47,7 +45,7 @@ public class CvPdfService {
         private final S3Client s3Client;
         private final S3Presigner s3Presigner;
         private final CvRepository cvRepository;
-        private final ApplicationEventPublisher eventPublisher;
+        private final com.kiemjob.backend.repository.CvAnalysisRepository cvAnalysisRepository;
 
         @Value("${aws.s3.bucket:${app.aws.s3.bucket:kiemjob-media-2026-abc123}}")
         private String bucketName;
@@ -134,10 +132,18 @@ public class CvPdfService {
 
                         CvPdfFile saved = repository.saveAndFlush(entity);
 
-                        // Nếu CV đang ở chế độ công khai, phát sự kiện tự động phân tích
+                        // Invalidation: Khi tải lên bản PDF mới, vô hiệu hóa phân tích cũ và tắt public
+                        cvAnalysisRepository.findByCv_Id(cvId).ifPresent(oldAnalysis -> {
+                                oldAnalysis.setAnalysisStatus("pending");
+                                oldAnalysis.setContentHash(null);
+                                oldAnalysis.setUpdatedAt(java.time.LocalDateTime.now());
+                                cvAnalysisRepository.save(oldAnalysis);
+                        });
+
                         cvRepository.findById(cvId).ifPresent(cv -> {
                                 if (Boolean.TRUE.equals(cv.getIsPublic())) {
-                                        eventPublisher.publishEvent(new CvAnalysisRequestedEvent(cvId, "UPLOAD_PDF"));
+                                        cv.setIsPublic(false);
+                                        cvRepository.save(cv);
                                 }
                         });
 

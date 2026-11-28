@@ -7,11 +7,13 @@ import jakarta.validation.Valid;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Locale;
 
 @RestController
 @RequestMapping("/api")
@@ -19,10 +21,14 @@ import java.util.List;
 public class ConversationController {
 
     private final ConversationService conversationService;
+    private final SimpMessagingTemplate messagingTemplate;
 
-    // Constructor viết thủ công, không cần Lombok
-    public ConversationController(ConversationService conversationService) {
+    public ConversationController(
+            ConversationService conversationService,
+            SimpMessagingTemplate messagingTemplate
+    ) {
         this.conversationService = conversationService;
+        this.messagingTemplate = messagingTemplate;
     }
 
     // GET /api/conversations
@@ -98,6 +104,26 @@ public class ConversationController {
         MessageResponse response = conversationService.sendMessage(
                 id, request, authentication.getName()
         );
+
+        // Phát realtime tới topic cuộc trò chuyện
+        messagingTemplate.convertAndSend(
+                "/topic/conversations/" + id,
+                response
+        );
+
+        // Gửi thông báo riêng đến /user/queue/messages của người nhận
+        String recipientEmail = conversationService.getRecipientEmail(
+                id,
+                authentication.getName()
+        );
+
+        if (recipientEmail != null && !recipientEmail.equalsIgnoreCase(authentication.getName())) {
+            messagingTemplate.convertAndSendToUser(
+                    recipientEmail.trim().toLowerCase(Locale.ROOT),
+                    "/queue/messages",
+                    response
+            );
+        }
 
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }

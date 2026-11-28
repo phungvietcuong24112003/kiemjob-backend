@@ -146,6 +146,12 @@ public class ProfileService {
         if (recruiter != null && recruiter.getCompanyId() != null) {
             company = companyRepository.findById(recruiter.getCompanyId())
                     .orElseGet(Company::new);
+            if (company.isDeleted()) {
+                throw new ResponseStatusException(
+                        HttpStatus.FORBIDDEN,
+                        CompanyService.DELETED_COMPANY_FORBIDDEN_MSG
+                );
+            }
         } else {
             if (recruiter == null) {
                 recruiter = new Recruiter();

@@ -36,6 +36,8 @@ public class ApplicationResponse {
     private String coverLatter;
     private String status;
     private LocalDateTime appliedAt;
+    private Integer aiOverallScore;
+    private String aiScoreStatus;
 
     public static ApplicationResponse fromEntity(Application entity) {
         return fromEntity(entity, (String) null);

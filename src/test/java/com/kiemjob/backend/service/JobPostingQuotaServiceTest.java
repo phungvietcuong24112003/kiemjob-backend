@@ -42,7 +42,7 @@ class JobPostingQuotaServiceTest {
     }
 
     @Test
-    @DisplayName("Lấy quota: Công ty còn hạn mức FREE (used=1, remaining=2)")
+    @DisplayName("Lấy quota: Công ty luôn có hạn mức đăng tin (không giới hạn)")
     void getCompanyQuota_available() {
         when(jobPostRepository.countActiveFreeJobsByCompanyId(1L)).thenReturn(1L);
 
@@ -50,76 +50,40 @@ class JobPostingQuotaServiceTest {
 
         assertNotNull(response);
         assertEquals(1L, response.getUsedFreeJobs());
-        assertEquals(3L, response.getMaxFreeJobs());
-        assertEquals(2L, response.getRemainingFreeJobs());
+        assertEquals(999999L, response.getMaxFreeJobs());
+        assertEquals(999999L, response.getRemainingFreeJobs());
         assertTrue(response.isFreeAvailable());
-        assertEquals(1000L, response.getPricePerDay());
-        assertEquals(3, response.getMinDurationDays());
-        assertEquals(90, response.getMaxDurationDays());
     }
 
     @Test
-    @DisplayName("Lấy quota: Công ty đã dùng hết hạn mức FREE (used=3, remaining=0)")
+    @DisplayName("Lấy quota: Công ty có nhiều tin vẫn luôn sẵn sàng (không giới hạn)")
     void getCompanyQuota_exhausted() {
-        when(jobPostRepository.countActiveFreeJobsByCompanyId(1L)).thenReturn(3L);
+        when(jobPostRepository.countActiveFreeJobsByCompanyId(1L)).thenReturn(10L);
 
         JobPostingQuotaResponse response = quotaService.getCompanyQuota(1L);
 
         assertNotNull(response);
-        assertEquals(3L, response.getUsedFreeJobs());
-        assertEquals(0L, response.getRemainingFreeJobs());
-        assertFalse(response.isFreeAvailable());
+        assertEquals(10L, response.getUsedFreeJobs());
+        assertTrue(response.isFreeAvailable());
     }
 
     @Test
-    @DisplayName("Validate và Lock FREE Quota: Thành công khi used < 3")
+    @DisplayName("Validate và Lock FREE Quota: Luôn thành công không giới hạn")
     void validateAndLockFreeQuota_success() {
         when(companyRepository.findByIdWithLock(1L)).thenReturn(Optional.of(testCompany));
-        when(jobPostRepository.countActiveFreeJobsByCompanyId(1L)).thenReturn(2L);
 
         Company result = quotaService.validateAndLockFreeQuota(1L);
 
         assertNotNull(result);
         assertEquals(1L, result.getId());
         verify(companyRepository).findByIdWithLock(1L);
-        verify(jobPostRepository).countActiveFreeJobsByCompanyId(1L);
     }
 
     @Test
-    @DisplayName("Validate và Lock FREE Quota: Ném lỗi 409 CONFLICT khi used >= 3")
-    void validateAndLockFreeQuota_conflictWhenExhausted() {
-        when(companyRepository.findByIdWithLock(1L)).thenReturn(Optional.of(testCompany));
-        when(jobPostRepository.countActiveFreeJobsByCompanyId(1L)).thenReturn(3L);
-
-        ResponseStatusException ex = assertThrows(
-                ResponseStatusException.class,
-                () -> quotaService.validateAndLockFreeQuota(1L)
-        );
-
-        assertEquals(HttpStatus.CONFLICT, ex.getStatusCode());
-        assertTrue(ex.getReason().contains("đạt giới hạn tối đa 3 tin"));
-    }
-
-    @Test
-    @DisplayName("Validate cho Job cụ thể: Cho phép khi các tin khác < 3")
+    @DisplayName("Validate cho Job cụ thể: Luôn thành công không giới hạn")
     void validateAndLockFreeQuotaForJob_success() {
         when(companyRepository.findByIdWithLock(1L)).thenReturn(Optional.of(testCompany));
-        when(jobPostRepository.countOtherActiveFreeJobs(1L, 100L)).thenReturn(2L);
 
         assertDoesNotThrow(() -> quotaService.validateAndLockFreeQuotaForJob(1L, 100L));
-    }
-
-    @Test
-    @DisplayName("Validate cho Job cụ thể: Chặn 409 CONFLICT khi các tin khác đã đủ 3")
-    void validateAndLockFreeQuotaForJob_conflict() {
-        when(companyRepository.findByIdWithLock(1L)).thenReturn(Optional.of(testCompany));
-        when(jobPostRepository.countOtherActiveFreeJobs(1L, 100L)).thenReturn(3L);
-
-        ResponseStatusException ex = assertThrows(
-                ResponseStatusException.class,
-                () -> quotaService.validateAndLockFreeQuotaForJob(1L, 100L)
-        );
-
-        assertEquals(HttpStatus.CONFLICT, ex.getStatusCode());
     }
 }

@@ -27,7 +27,7 @@ public class AdminService {
 
     @Transactional(readOnly = true)
     public AdminStatsResponse getStats() {
-        long totalCompanies = companyRepository.count();
+        long totalCompanies = companyRepository.countByStatusNot(com.kiemjob.backend.entity.Company.STATUS_DELETED);
         long pendingCompanies = companyRepository.countByStatus("pending");
         long approvedCompanies = companyRepository.countByStatus("approved");
 
@@ -80,7 +80,8 @@ public class AdminService {
                     name,
                     acc.getRole(),
                     acc.isEmailVerified(),
-                    status
+                    status,
+                    acc.getCreatedAt()
             ));
         }
 
@@ -111,7 +112,8 @@ public class AdminService {
                 name,
                 acc.getRole(),
                 acc.isEmailVerified(),
-                status
+                status,
+                acc.getCreatedAt()
         );
     }
 }

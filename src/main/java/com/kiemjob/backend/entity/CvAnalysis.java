@@ -47,9 +47,6 @@ public class CvAnalysis {
     @Column(name = "summary", columnDefinition = "TEXT")
     private String summary;
 
-    @Column(name = "embedding", columnDefinition = "TEXT")
-    private String embedding;
-
     @Column(name = "quality_score", precision = 5, scale = 2)
     private BigDecimal qualityScore;
 

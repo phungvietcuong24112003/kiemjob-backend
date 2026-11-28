@@ -8,8 +8,10 @@ import com.kiemjob.backend.entity.JobPost;
 import com.kiemjob.backend.repository.CandidateJobInteractionRepository;
 import com.kiemjob.backend.repository.CandidateRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
+import com.kiemjob.backend.service.redis.RedisService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,6 +33,9 @@ public class CandidateInteractionService {
     private final CandidateRepository candidateRepository;
     private final JobPostRepository jobPostRepository;
 
+    @Autowired(required = false)
+    private RedisService redisService;
+
     public InteractionResponse recordInteraction(Long accountId, InteractionRequest request) {
         Candidate candidate = candidateRepository.findByAccountId(accountId)
                 .orElseThrow(() -> new ResponseStatusException(
@@ -41,7 +46,17 @@ public class CandidateInteractionService {
                         HttpStatus.NOT_FOUND, "Không tìm thấy tin tuyển dụng"));
 
         doRecord(candidate, jobPost, request.getActionType());
+        evictRecommendationCache(accountId);
         return new InteractionResponse(true, "Đã ghi nhận tương tác thành công");
+    }
+
+    private void evictRecommendationCache(Long accountId) {
+        if (redisService == null || accountId == null) return;
+        redisService.delete(java.util.List.of(
+                "rec:jobs:" + accountId + ":p0:s30",
+                "rec:jobs:" + accountId + ":p0:s10",
+                "rec:jobs:" + accountId + ":p0:s6"
+        ));
     }
 
     public void recordView(Long candidateId, Long jobId) {

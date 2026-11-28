@@ -91,21 +91,23 @@ public class JobModerationService {
 
         // 3. Lấy toàn bộ nội dung chi tiết
         List<JobDetail> details = jobDetailRepository.findByJobPost_IdOrderByIdAsc(jobId);
-        if (details.isEmpty()) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Bài tuyển dụng chưa có nội dung chi tiết để kiểm duyệt"
-            );
-        }
 
-        // 4. Ghép nội dung các phần thành description (chỉ lấy tiêu đề và nội dung chi tiết, không kèm thông tin nhạy cảm của nhà tuyển dụng)
+        // 4. Ghép nội dung các phần thành description (tiêu đề và nội dung chi tiết)
         StringBuilder description = new StringBuilder();
-        for (JobDetail detail : details) {
-            description.append("[").append(detail.getTitle()).append("]\n");
-            if (detail.getContent() != null) {
-                description.append(AiTextSanitizer.stripHtmlPreservingBreaks(detail.getContent()));
+        if (!details.isEmpty()) {
+            for (JobDetail detail : details) {
+                description.append("[").append(detail.getTitle()).append("]\n");
+                if (detail.getContent() != null) {
+                    description.append(AiTextSanitizer.stripHtmlPreservingBreaks(detail.getContent()));
+                }
+                description.append("\n\n");
             }
-            description.append("\n\n");
+        } else {
+            // Trường hợp bài đăng chưa có chi tiết riêng biệt, sử dụng thông tin cơ bản
+            description.append(jobPost.getTitle());
+            if (jobPost.getEducationalRequirement() != null) {
+                description.append("\nYêu cầu học vấn: ").append(jobPost.getEducationalRequirement());
+            }
         }
 
         // 5. Chuẩn bị thực thể kiểm duyệt
@@ -113,7 +115,7 @@ public class JobModerationService {
         moderation.setJobPost(jobPost);
 
         try {
-            // 6. Gọi Groq AI qua AiModerationService
+            // 6. Gọi AI Moderation Service
             AiModerationResponse aiResponse = aiModerationService.moderate(
                     jobPost.getTitle(),
                     description.toString()
@@ -123,7 +125,7 @@ public class JobModerationService {
             JsonNode result = objectMapper.valueToTree(aiResponse);
             moderation.setResult(result);
 
-            // 8. Xác định trạng thái kiểm duyệt
+            // 8. Xác định trạng thái kiểm duyệt dựa trên 6 nhãn
             boolean hasRisk = aiResponse != null
                     && aiResponse.results() != null
                     && aiResponse.results().values().stream().anyMatch(this::hasRiskPrediction);
@@ -131,13 +133,14 @@ public class JobModerationService {
             moderation.setModerationStatus(hasRisk ? "pending_review" : "passed");
 
         } catch (Exception exception) {
-            log.error("Lỗi khi kết nối hoặc xử lý kết quả từ Groq AI cho job {}: {}", jobId, exception.getMessage());
+            log.error("Lỗi khi kết nối hoặc xử lý kết quả từ AI Moderation Service cho job {}: {}", jobId, exception.getMessage());
 
             ObjectNode errorResult = objectMapper.createObjectNode();
             String errorMsg = exception.getMessage() != null
                     ? exception.getMessage()
                     : exception.getClass().getSimpleName();
             errorResult.put("error", sanitizeErrorMessage(errorMsg));
+            errorResult.put("status", "FAILED");
 
             // Fail-safe: Luôn gán status là error và KHÔNG cho bài đăng tự động qua khi xảy ra sự cố
             moderation.setResult(errorResult);

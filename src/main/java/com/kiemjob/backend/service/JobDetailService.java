@@ -25,6 +25,7 @@ public class JobDetailService {
     private final JobDetailRepository jobDetailRepository;
     private final JobPostRepository jobPostRepository;
     private final CurrentUserService currentUserService;
+    private final com.kiemjob.backend.service.search.JobSearchIndexService jobSearchIndexService;
 
     // Thêm mục chi tiết vào tin tuyển dụng
     @Transactional
@@ -39,9 +40,9 @@ public class JobDetailService {
         jobDetail.setJobPost(jobPost);
         applyRequest(jobDetail, request);
 
-        return JobDetailResponse.fromEntity(
-                jobDetailRepository.save(jobDetail)
-        );
+        JobDetail saved = jobDetailRepository.save(jobDetail);
+        jobSearchIndexService.reindexJobPost(jobId);
+        return JobDetailResponse.fromEntity(saved);
     }
 
     // Lấy danh sách mục chi tiết của một tin
@@ -75,9 +76,9 @@ public class JobDetailService {
 
         applyRequest(jobDetail, request);
 
-        return JobDetailResponse.fromEntity(
-                jobDetailRepository.save(jobDetail)
-        );
+        JobDetail saved = jobDetailRepository.save(jobDetail);
+        jobSearchIndexService.reindexJobPost(jobId);
+        return JobDetailResponse.fromEntity(saved);
     }
 
     // Xóa mục chi tiết
@@ -88,6 +89,7 @@ public class JobDetailService {
 
         JobDetail jobDetail = findJobDetail(jobId, id);
         jobDetailRepository.delete(jobDetail);
+        jobSearchIndexService.reindexJobPost(jobId);
     }
 
     private void applyRequest(

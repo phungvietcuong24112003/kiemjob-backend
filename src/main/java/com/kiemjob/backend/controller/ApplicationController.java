@@ -99,11 +99,20 @@ public class ApplicationController {
         return applicationService.bulkUpdateStatus(request);
     }
 
-    // Chấm điểm CV so với yêu cầu bài post (on-demand, cache bộ nhớ)
+    // Chấm điểm CV so với yêu cầu bài post (lưu bền vững trong PostgreSQL cv_job_matches)
     @PostMapping("/applications/{id}/ai-score")
     @PreAuthorize("hasAnyRole('ADMIN', 'RECRUITER')")
-    public ApplicationAiScoreResponse scoreApplicationAgainstJob(@PathVariable Long id) {
-        return applicationService.scoreApplicationAgainstJob(id);
+    public ApplicationAiScoreResponse scoreApplicationAgainstJob(
+            @PathVariable Long id,
+            @RequestParam(defaultValue = "false") boolean forceRefresh) {
+        return applicationService.scoreApplicationAgainstJob(id, forceRefresh);
+    }
+
+    // Lấy kết quả phân tích CV-Job đã lưu trong PostgreSQL
+    @GetMapping("/applications/{id}/ai-score")
+    @PreAuthorize("hasAnyRole('ADMIN', 'RECRUITER')")
+    public ApplicationAiScoreResponse getSavedAiScore(@PathVariable Long id) {
+        return applicationService.getSavedAiScore(id);
     }
 
     // Rút đơn ứng tuyển - Chỉ candidate chủ đơn

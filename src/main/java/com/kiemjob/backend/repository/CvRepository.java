@@ -15,6 +15,12 @@ public interface CvRepository extends JpaRepository<Cv, Long> {
 
     Optional<Cv> findByIdAndCandidate_Id(Long id, Long candidateId);
 
+    @Query("SELECT c FROM Cv c LEFT JOIN FETCH c.candidate WHERE c.id = :id AND c.candidate.id = :candidateId")
+    Optional<Cv> findWithCandidateByIdAndCandidateId(@Param("id") Long id, @Param("candidateId") Long candidateId);
+
+    @Query("SELECT c FROM Cv c LEFT JOIN FETCH c.candidate WHERE c.id = :id")
+    Optional<Cv> findWithCandidateById(@Param("id") Long id);
+
     boolean existsByIdAndCandidate_Id(Long id, Long candidateId);
 
     boolean existsByIdAndCandidate_AccountId(Long id, Long accountId);

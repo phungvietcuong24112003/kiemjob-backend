@@ -15,6 +15,8 @@ import com.kiemjob.backend.repository.RecruiterRepository;
 import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.repository.AccountRepository;
 import com.kiemjob.backend.security.CurrentUserService;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -65,6 +67,21 @@ public class JobPostService {
     private final JobPostingOrderRepository jobPostingOrderRepository;
     private final JobPostingOrderService jobPostingOrderService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.kiemjob.backend.service.search.JobSearchIndexService jobSearchIndexService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.kiemjob.backend.repository.JobPostSearchRepository jobPostSearchRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.kiemjob.backend.service.search.SearchTaxonomyService searchTaxonomyService;
+
+    private void reindexSearchDocSafely(Long jobPostId) {
+        if (jobSearchIndexService != null && jobPostId != null) {
+            jobSearchIndexService.reindexJobPost(jobPostId);
+        }
+    }
+
     public JobPostService(
             JobPostRepository jobPostRepository,
             CompanyRepository companyRepository,
@@ -99,6 +116,7 @@ public class JobPostService {
         this.jobPostingOrderService = jobPostingOrderService;
     }
 
+    @CacheEvict(value = "featured_jobs", allEntries = true)
     @Transactional
     public JobPostResponse create(JobPostRequest request) {
         validateSalary(request.getSalaryMin(), request.getSalaryMax());
@@ -125,6 +143,13 @@ public class JobPostService {
                     .orElseThrow(() -> notFound("Không tìm thấy công ty của nhà tuyển dụng"));
         }
 
+        if (company.isDeleted()) {
+            if (currentUserService.isAdmin()) {
+                throw conflict("Không thể tạo tin tuyển dụng cho doanh nghiệp đã bị xóa");
+            }
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, CompanyService.DELETED_COMPANY_FORBIDDEN_MSG);
+        }
+
         JobPost jobPost = new JobPost();
         jobPost.setCompany(company);
         jobPost.setCategory(category);
@@ -143,10 +168,6 @@ public class JobPostService {
             if ("open".equals(targetStatus)) {
                 jobPost.setModerationStatus("APPROVED");
                 jobPost.setPostedAt(LocalDateTime.now());
-                if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
-                    int duration = jobPost.getDurationDays() != null ? jobPost.getDurationDays() : 30;
-                    jobPost.setPaidUntil(LocalDateTime.now().plusDays(duration));
-                }
             } else {
                 jobPost.setModerationStatus("DRAFT");
                 jobPost.setPostedAt(null);
@@ -158,12 +179,8 @@ public class JobPostService {
             boolean submitForReview = !Boolean.FALSE.equals(request.getSubmitForReview());
             if (submitForReview) {
                 jobPost.setModerationStatus("PENDING_REVIEW");
-                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
-                    // Kiểm tra và khóa quota FREE theo Company
-                    jobPostingQuotaService.validateAndLockFreeQuota(company.getId());
-                }
             } else {
-                // Bản nháp chưa gửi duyệt: không chiếm quota
+                // Bản nháp chưa gửi duyệt
                 jobPost.setModerationStatus("DRAFT");
             }
         }
@@ -174,6 +191,7 @@ public class JobPostService {
             if (request.getAddresses() != null && !request.getAddresses().isEmpty()) {
                 addresses = jobAddressService.syncAddresses(savedPost.getId(), request.getAddresses());
             }
+            reindexSearchDocSafely(savedPost.getId());
             return JobPostResponse.fromEntity(savedPost, addresses);
         } catch (DataIntegrityViolationException ex) {
             throw conflict("Dữ liệu tin tuyển dụng vi phạm ràng buộc");
@@ -212,23 +230,68 @@ public class JobPostService {
             }
         }
 
-        Specification<JobPost> spec = JobPostSpecification.filterJobs(
-                keyword,
-                status,
-                companyId,
-                categoryId,
-                provinceId,
-                salaryMin,
-                salaryMax,
-                workingMode,
-                skillIds,
-                specializationId,
-                isAdmin,
-                isOwnerRecruiter,
-                sort
-        );
-
-        Page<JobPost> postsPage = jobPostRepository.findAll(spec, pageable);
+        Page<JobPost> postsPage;
+        if (keyword != null && !keyword.isBlank()
+                && jobPostSearchRepository != null
+                && searchTaxonomyService != null) {
+            var expansion = searchTaxonomyService.expandQuery(keyword);
+            if (!expansion.foldedKeyword().isEmpty()) {
+                String effectiveSort = (sort == null || sort.isBlank() || "newest".equalsIgnoreCase(sort))
+                        ? "relevance"
+                        : sort;
+                Page<Long> idPage = jobPostSearchRepository.searchJobIds(
+                        expansion,
+                        status,
+                        companyId,
+                        categoryId,
+                        provinceId,
+                        salaryMin,
+                        salaryMax,
+                        workingMode,
+                        skillIds,
+                        specializationId,
+                        isAdmin,
+                        isOwnerRecruiter,
+                        effectiveSort,
+                        pageable
+                );
+                if (idPage.isEmpty()) {
+                    return Page.empty(pageable);
+                }
+                List<Long> orderedIds = idPage.getContent();
+                java.util.Map<Long, JobPost> byId = jobPostRepository.findByIdIn(orderedIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(JobPost::getId, p -> p));
+                List<JobPost> orderedPosts = orderedIds.stream()
+                        .map(byId::get)
+                        .filter(java.util.Objects::nonNull)
+                        .toList();
+                postsPage = new PageImpl<>(orderedPosts, pageable, idPage.getTotalElements());
+            } else {
+                Specification<JobPost> spec = JobPostSpecification.filterJobs(
+                        keyword, status, companyId, categoryId, provinceId,
+                        salaryMin, salaryMax, workingMode, skillIds, specializationId,
+                        isAdmin, isOwnerRecruiter, sort
+                );
+                postsPage = jobPostRepository.findAll(spec, pageable);
+            }
+        } else {
+            Specification<JobPost> spec = JobPostSpecification.filterJobs(
+                    keyword,
+                    status,
+                    companyId,
+                    categoryId,
+                    provinceId,
+                    salaryMin,
+                    salaryMax,
+                    workingMode,
+                    skillIds,
+                    specializationId,
+                    isAdmin,
+                    isOwnerRecruiter,
+                    sort
+            );
+            postsPage = jobPostRepository.findAll(spec, pageable);
+        }
         if (postsPage.isEmpty()) {
             return Page.empty(pageable);
         }
@@ -271,6 +334,7 @@ public class JobPostService {
         return getAll(null, status, companyId, categoryId, provinceId, null, null, null, null, null, 0, 10, "newest");
     }
 
+    @Cacheable(value = "featured_jobs", key = "#categoryId != null ? #categoryId : 'all'")
     @Transactional(readOnly = true)
     public List<JobPostResponse> getFeaturedJobs(Long categoryId) {
         List<JobPost> posts = jobPostRepository.findFeaturedJobs(categoryId);
@@ -307,7 +371,9 @@ public class JobPostService {
     public JobPostResponse getById(Long id) {
         JobPost jobPost = findJobPost(id);
 
-        if (!"open".equalsIgnoreCase(jobPost.getStatus())) {
+        if (!"open".equalsIgnoreCase(jobPost.getStatus())
+                || jobPost.getCompany() == null
+                || !Company.STATUS_APPROVED.equalsIgnoreCase(jobPost.getCompany().getStatus())) {
             assertCanViewNonOpenJobPost(jobPost);
         }
 
@@ -318,6 +384,7 @@ public class JobPostService {
         return response;
     }
 
+    @CacheEvict(value = "featured_jobs", allEntries = true)
     @Transactional
     public JobPostResponse update(Long id, JobPostRequest request) {
         validateSalary(request.getSalaryMin(), request.getSalaryMax());
@@ -345,9 +412,6 @@ public class JobPostService {
                 jobPost.setPostedAt(null);
                 if (submitForReview) {
                     jobPost.setModerationStatus("PENDING_REVIEW");
-                    if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
-                        jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
-                    }
                 } else {
                     jobPost.setModerationStatus("DRAFT");
                 }
@@ -363,6 +427,7 @@ public class JobPostService {
             if (request.getAddresses() != null) {
                 jobAddressService.syncAddresses(savedPost.getId(), request.getAddresses());
             }
+            reindexSearchDocSafely(savedPost.getId());
             List<JobAddressResponse> addresses = jobAddressService.getByJobPostId(savedPost.getId());
             JobPostResponse response = JobPostResponse.fromEntity(savedPost, addresses);
             jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(savedPost.getId())
@@ -373,6 +438,7 @@ public class JobPostService {
         }
     }
 
+    @CacheEvict(value = "featured_jobs", allEntries = true)
     @Transactional
     public void delete(Long id) {
         JobPost jobPost = findJobPost(id);
@@ -398,6 +464,7 @@ public class JobPostService {
         return updateStatus(id, status, null);
     }
 
+    @CacheEvict(value = "featured_jobs", allEntries = true)
     @Transactional
     public JobPostResponse updateStatus(Long id, String status, String reason) {
         validateStatusFilter(status);
@@ -408,7 +475,11 @@ public class JobPostService {
         boolean isAdmin = currentUserService.isAdmin();
 
         // 1. Khóa Company trước
-        companyRepository.findByIdWithLock(companyId);
+        Company company = companyRepository.findByIdWithLock(companyId)
+                .orElseThrow(() -> notFound("Không tìm thấy công ty có ID: " + companyId));
+        if (company.isDeleted() && !isAdmin) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, CompanyService.DELETED_COMPANY_FORBIDDEN_MSG);
+        }
 
         // 2. Khóa JobPost sau
         JobPost jobPost = jobPostRepository.findByIdWithLock(id)
@@ -432,37 +503,17 @@ public class JobPostService {
                     );
                 }
 
-                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
-                    jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
-                    jobPost.setStatus("open");
-                } else if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
-                    if (jobPost.getPaidUntil() != null && jobPost.getPaidUntil().isAfter(LocalDateTime.now())) {
-                        jobPost.setStatus("open");
-                    } else {
-                        throw new ResponseStatusException(
-                                HttpStatus.BAD_REQUEST,
-                                "Tin tuyển dụng trả phí đã hết hạn hiển thị. Vui lòng tạo đơn gia hạn trước khi mở lại."
-                        );
-                    }
-                }
+                jobPost.setStatus("open");
             } else {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Không thể chuyển trạng thái tùy ý");
             }
         } else {
             // Quản trị viên thao tác
             if ("open".equalsIgnoreCase(status)) {
-                if ("FREE".equalsIgnoreCase(jobPost.getPostingType())) {
-                    jobPostingQuotaService.validateAndLockFreeQuotaForJob(companyId, id);
-                    jobPost.setStatus("open");
-                    jobPost.setModerationStatus("APPROVED");
-                    if (jobPost.getPostedAt() == null) {
-                        jobPost.setPostedAt(LocalDateTime.now());
-                    }
-                } else if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
-                    // Tin PAID: Duyệt tin thành APPROVED nhưng để status 'draft' chờ Recruiter thanh toán
-                    jobPost.setModerationStatus("APPROVED");
-                    jobPost.setStatus("draft");
-                    jobPostingOrderService.createOrderForApprovedPaidJob(jobPost, adminAccount);
+                jobPost.setStatus("open");
+                jobPost.setModerationStatus("APPROVED");
+                if (jobPost.getPostedAt() == null) {
+                    jobPost.setPostedAt(LocalDateTime.now());
                 }
 
                 saveJobModerationRecord(jobPost, adminAccount, "approved", reason);
@@ -481,6 +532,7 @@ public class JobPostService {
         }
 
         JobPost savedPost = jobPostRepository.saveAndFlush(jobPost);
+        reindexSearchDocSafely(savedPost.getId());
         List<JobAddressResponse> addresses = jobAddressService.getByJobPostId(savedPost.getId());
         JobPostResponse response = JobPostResponse.fromEntity(savedPost, addresses);
         jobModerationRepository.findFirstByJobPost_IdOrderByCreatedAtDescIdDesc(savedPost.getId())
@@ -557,6 +609,12 @@ public class JobPostService {
                     "Bạn không có quyền quản lý tin tuyển dụng này"
             );
         }
+        if (jobPost.getCompany().isDeleted()) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    CompanyService.DELETED_COMPANY_FORBIDDEN_MSG
+            );
+        }
     }
 
     private void assertCanViewNonOpenJobPost(JobPost jobPost) {
@@ -601,22 +659,39 @@ public class JobPostService {
         jobPost.setSalaryMin(request.getSalaryMin());
         jobPost.setSalaryMax(request.getSalaryMax());
 
-        if (request.getPostingType() != null && !request.getPostingType().isBlank()) {
-            jobPost.setPostingType(request.getPostingType().trim().toUpperCase());
+        // Bảo toàn dữ liệu khi PUT không gửi trường requiredSkills (null)
+        if (request.getRequiredSkills() != null) {
+            jobPost.setRequiredSkills(normalizeRequiredSkills(request.getRequiredSkills()));
+        } else if (jobPost.getRequiredSkills() == null) {
+            jobPost.setRequiredSkills(new java.util.ArrayList<>());
         }
-        if ("PAID".equalsIgnoreCase(jobPost.getPostingType())) {
-            if (request.getDurationDays() != null && request.getDurationDays() >= 3) {
-                jobPost.setDurationDays(request.getDurationDays());
-            } else if (jobPost.getDurationDays() == null) {
-                jobPost.setDurationDays(30);
-            }
-            // Nếu là tin PAID mà chưa có hạn nộp hồ sơ thì tự động gán theo số ngày trả phí
-            if (jobPost.getApplicationDeadline() == null) {
-                jobPost.setApplicationDeadline(LocalDate.now().plusDays(jobPost.getDurationDays()));
-            }
-        } else {
-            jobPost.setDurationDays(null);
+
+        if (request.getApplicationDeadline() == null && request.getDurationDays() != null && request.getDurationDays() >= 3) {
+            jobPost.setApplicationDeadline(LocalDate.now().plusDays(request.getDurationDays()));
         }
+        jobPost.setPostingType("FREE");
+        jobPost.setDurationDays(null);
+    }
+
+    private List<String> normalizeRequiredSkills(List<String> rawSkills) {
+        if (rawSkills == null || rawSkills.isEmpty()) {
+            return new java.util.ArrayList<>();
+        }
+        java.util.Set<String> seenLower = new java.util.HashSet<>();
+        List<String> result = new java.util.ArrayList<>();
+        for (String raw : rawSkills) {
+            if (raw == null) continue;
+            String cleaned = raw.trim().replaceAll("\\s+", " ");
+            if (cleaned.isEmpty()) continue;
+            String key = cleaned.toLowerCase(java.util.Locale.ROOT);
+            if (seenLower.add(key)) {
+                result.add(cleaned);
+                if (result.size() >= 15) {
+                    break;
+                }
+            }
+        }
+        return result;
     }
 
     private void validateSalary(BigDecimal min, BigDecimal max) {
@@ -708,6 +783,7 @@ public class JobPostService {
             }
         }
 
+        reindexSearchDocSafely(jobPostId);
         return getSpecializationsByJobPostId(jobPostId);
     }
 

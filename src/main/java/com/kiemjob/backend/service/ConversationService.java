@@ -304,8 +304,36 @@ public class ConversationService {
         message.setSenderType(participant.type());
         message.setContent(content);
 
-        return MessageResponse.from(
-                messageRepository.saveAndFlush(message));
+        Message saved = messageRepository.saveAndFlush(message);
+
+        String senderName = null;
+        String senderAvatar = null;
+        if ("candidate".equals(participant.type())) {
+            if (conversation.getCandidateId() != null) {
+                var candidateOpt = candidateRepository.findById(conversation.getCandidateId());
+                if (candidateOpt.isPresent()) {
+                    senderName = candidateOpt.get().getFullname();
+                    senderAvatar = candidateOpt.get().getAvatarUrl();
+                }
+            }
+        } else if ("recruiter".equals(participant.type())) {
+            if (conversation.getRecruiterId() != null) {
+                var recruiterOpt = recruiterRepository.findById(conversation.getRecruiterId());
+                if (recruiterOpt.isPresent()) {
+                    var r = recruiterOpt.get();
+                    senderName = r.getFullName();
+                    if (r.getCompanyId() != null) {
+                        var compOpt = companyRepository.findById(r.getCompanyId());
+                        if (compOpt.isPresent() && compOpt.get().getName() != null && !compOpt.get().getName().isBlank()) {
+                            senderName = compOpt.get().getName();
+                            senderAvatar = compOpt.get().getLogoUrl();
+                        }
+                    }
+                }
+            }
+        }
+
+        return MessageResponse.from(saved, senderName, senderAvatar);
     }
 
     // 7. Xóa tin nhắn: chỉ người gửi mới được xóa

@@ -1,6 +1,7 @@
 package com.kiemjob.backend.entity;
 
 import jakarta.persistence.*;
+import java.time.LocalDateTime;
 
 @Entity
 @Table(
@@ -12,6 +13,10 @@ import jakarta.persistence.*;
     }
 )
 public class Company {
+
+    public static final String STATUS_PENDING = "pending";
+    public static final String STATUS_APPROVED = "approved";
+    public static final String STATUS_DELETED = "deleted";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -46,6 +51,12 @@ public class Company {
 
     @Column(name = "total_spending", nullable = false)
     private Long totalSpending = 0L;
+
+    @Column(name = "deleted_at")
+    private LocalDateTime deletedAt;
+
+    @Column(name = "deleted_by")
+    private Long deletedBy;
 
     public Company() {
     }
@@ -135,12 +146,34 @@ public class Company {
         this.membershipTier = calculateMembershipTier(this.totalSpending);
     }
 
+    public LocalDateTime getDeletedAt() {
+        return deletedAt;
+    }
+
+    public void setDeletedAt(LocalDateTime deletedAt) {
+        this.deletedAt = deletedAt;
+    }
+
+    public Long getDeletedBy() {
+        return deletedBy;
+    }
+
+    public void setDeletedBy(Long deletedBy) {
+        this.deletedBy = deletedBy;
+    }
+
+    @Transient
+    public boolean isDeleted() {
+        return STATUS_DELETED.equalsIgnoreCase(this.status) || this.deletedAt != null;
+    }
+
     /**
      * Tính toán xếp hạng thành viên dựa vào tổng số tiền chi tiêu:
      * - Dưới 500.000 VNĐ: bronze (mặc định)
      * - Từ 500.000 VNĐ đến dưới 2.000.000 VNĐ: silver
      * - Từ 2.000.000 VNĐ đến dưới 5.000.000 VNĐ: gold
-     * - Từ 5.000.000 VNĐ trở lên: platinum
+     * - Từ 5.000.000 VNĐ đến dưới 10.000.000 VNĐ: platinum
+     * - Từ 10.000.000 VNĐ trở lên: diamond
      */
     public static String calculateMembershipTier(Long spending) {
         if (spending == null || spending < 500_000L) {
@@ -149,8 +182,10 @@ public class Company {
             return "silver";
         } else if (spending < 5_000_000L) {
             return "gold";
-        } else {
+        } else if (spending < 10_000_000L) {
             return "platinum";
+        } else {
+            return "diamond";
         }
     }
 

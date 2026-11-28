@@ -17,8 +17,6 @@ public class CvAnalysisRequest {
 
     private String summary;
 
-    private String embedding;
-
     @DecimalMin(value = "0.00", message = "Điểm chất lượng tối thiểu là 0")
     @DecimalMax(value = "100.00", message = "Điểm chất lượng tối đa là 100")
     private BigDecimal qualityScore;

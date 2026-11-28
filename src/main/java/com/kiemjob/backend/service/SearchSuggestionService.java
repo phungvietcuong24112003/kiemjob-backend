@@ -52,6 +52,12 @@ public class SearchSuggestionService {
     private final SkillRepository skillRepository;
     private final JobsCategoryRepository jobsCategoryRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.kiemjob.backend.service.search.SearchTaxonomyService searchTaxonomyService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.kiemjob.backend.service.redis.RedisService redisService;
+
     @Transactional
     public SearchSuggestionResponse getSuggestions(Long candidateId) {
         List<SearchSuggestionResponse.SearchHistoryItem> recentSearches = new ArrayList<>();
@@ -115,6 +121,16 @@ public class SearchSuggestionService {
             searchHistoryRepository.deleteOldestByCandidateId(candidate.getId(), deleteCount);
             log.debug("Đã dọn dẹp {} bản ghi tìm kiếm cũ vượt quá giới hạn {} của ứng viên ID {}", deleteCount, MAX_SEARCH_HISTORY, candidate.getId());
         }
+        evictRecommendationCache(accountId);
+    }
+
+    private void evictRecommendationCache(Long accountId) {
+        if (redisService == null || accountId == null) return;
+        redisService.delete(List.of(
+                "rec:jobs:" + accountId + ":p0:s30",
+                "rec:jobs:" + accountId + ":p0:s10",
+                "rec:jobs:" + accountId + ":p0:s6"
+        ));
     }
 
     /**
@@ -154,13 +170,23 @@ public class SearchSuggestionService {
         String cleanQuery = query.trim().toLowerCase(Locale.ROOT);
         Set<String> resultSet = new LinkedHashSet<>();
 
-        // 1. Khớp từ tiêu đề công việc đang mở
-        List<String> titles = jobPostRepository.findDistinctTitlesMatching(cleanQuery, 5);
-        for (String title : titles) {
-            if (title != null && !title.isBlank()) {
-                resultSet.add(title.trim());
+        // 0. Gợi ý từ Từ điển Ngành nghề / Chức danh (hỗ trợ không dấu và viết liền)
+        if (searchTaxonomyService != null) {
+            for (String label : searchTaxonomyService.findAutocompleteSuggestions(query, 4)) {
+                resultSet.add(label);
+                if (resultSet.size() >= AUTOCOMPLETE_LIMIT) break;
             }
-            if (resultSet.size() >= AUTOCOMPLETE_LIMIT) break;
+        }
+
+        // 1. Khớp từ tiêu đề công việc đang mở
+        if (resultSet.size() < AUTOCOMPLETE_LIMIT) {
+            List<String> titles = jobPostRepository.findDistinctTitlesMatching(cleanQuery, 5);
+            for (String title : titles) {
+                if (title != null && !title.isBlank()) {
+                    resultSet.add(title.trim());
+                }
+                if (resultSet.size() >= AUTOCOMPLETE_LIMIT) break;
+            }
         }
 
         // 2. Khớp từ kỹ năng

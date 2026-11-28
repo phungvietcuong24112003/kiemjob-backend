@@ -5,6 +5,7 @@ import com.kiemjob.backend.dto.ai.AiModerationResponse;
 import com.kiemjob.backend.dto.moderation.JobModerationResponse;
 import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.repository.AccountRepository;
+import com.kiemjob.backend.repository.JobModerationRepository;
 import com.kiemjob.backend.service.AiModerationService;
 import com.kiemjob.backend.service.JobModerationService;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,11 +32,15 @@ class JobModerationIntegrationTest {
     @Autowired
     private AccountRepository accountRepository;
 
+    @Autowired
+    private JobModerationRepository jobModerationRepository;
+
     @MockitoBean
     private AiModerationService aiModerationService;
 
     @BeforeEach
     void setUpMockAi() {
+        jobModerationRepository.deleteAll(jobModerationRepository.findByJobPost_IdOrderByCreatedAtDescIdDesc(3L));
         when(aiModerationService.moderate(any(), any())).thenReturn(
                 new AiModerationResponse("Tuyển dụng CTV", Map.of(
                         "JOB_SCAM", new AiLabelResult(0, 0.05),

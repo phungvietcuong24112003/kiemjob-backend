@@ -1,5 +1,6 @@
 package com.kiemjob.backend.controller;
 
+import com.kiemjob.backend.dto.company.CompanyDeleteImpactResponse;
 import com.kiemjob.backend.dto.company.CompanyRequest;
 import com.kiemjob.backend.dto.company.CompanyResponse;
 import com.kiemjob.backend.security.CurrentUserService;
@@ -110,11 +111,26 @@ public class CompanyController {
         return companyService.update(id, request);
     }
 
-    // Xóa công ty - Chỉ Quản trị viên (ADMIN)
+    // Admin xem thống kê dữ liệu ảnh hưởng trước khi xóa doanh nghiệp
+    @GetMapping("/{id}/delete-impact")
+    @PreAuthorize("hasRole('ADMIN')")
+    public CompanyDeleteImpactResponse getDeleteImpact(@PathVariable Long id) {
+        return companyService.getDeleteImpact(id);
+    }
+
+    // Xóa mềm công ty - Chỉ Quản trị viên (ADMIN)
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('ADMIN')")
     public void delete(@PathVariable Long id) {
         companyService.delete(id);
+    }
+
+    // Xóa vĩnh viễn công ty (chỉ cho phép khi đã xóa mềm và không còn dữ liệu lịch sử cần bảo tồn)
+    @DeleteMapping("/{id}/permanent")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @PreAuthorize("hasRole('ADMIN')")
+    public void hardDelete(@PathVariable Long id) {
+        companyService.hardDelete(id);
     }
 }

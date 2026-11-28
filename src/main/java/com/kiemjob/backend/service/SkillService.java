@@ -7,6 +7,8 @@ import com.kiemjob.backend.entity.SkillCategory;
 import com.kiemjob.backend.repository.SkillCategoryRepository;
 import com.kiemjob.backend.repository.SkillRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -23,6 +25,7 @@ public class SkillService {
     private final SkillRepository skillRepository;
     private final SkillCategoryRepository categoryRepository;
 
+    @Cacheable(value = "skills", key = "'all'")
     public List<SkillResponse> getAll() {
         return skillRepository.findAllByOrderByNameAsc()
                 .stream()
@@ -47,6 +50,7 @@ public class SkillService {
                 .toList();
     }
 
+    @CacheEvict(value = "skills", allEntries = true)
     @Transactional
     public SkillResponse create(SkillRequest request) {
         SkillCategory category = findCategory(request.getCategoryId());
@@ -69,6 +73,7 @@ public class SkillService {
         return saveSkill(skill);
     }
 
+    @CacheEvict(value = "skills", allEntries = true)
     @Transactional
     public SkillResponse update(Long id, SkillRequest request) {
         Skill skill = findSkill(id);
@@ -91,6 +96,7 @@ public class SkillService {
         return saveSkill(skill);
     }
 
+    @CacheEvict(value = "skills", allEntries = true)
     @Transactional
     public void delete(Long id) {
         skillRepository.delete(findSkill(id));

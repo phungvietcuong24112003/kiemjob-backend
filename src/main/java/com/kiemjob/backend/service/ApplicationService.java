@@ -11,6 +11,7 @@ import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.ApplicationStatus;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.entity.Cv;
+import com.kiemjob.backend.entity.CvJobMatch;
 import com.kiemjob.backend.entity.JobPost;
 import com.kiemjob.backend.entity.NotificationType;
 import com.kiemjob.backend.entity.Recruiter;
@@ -71,12 +72,19 @@ public class ApplicationService {
     @Autowired(required = false)
     private NotificationService notificationService;
 
+    @Autowired(required = false)
+    private CvJobMatchService cvJobMatchService;
+
     public void setCandidateInteractionService(CandidateInteractionService candidateInteractionService) {
         this.candidateInteractionService = candidateInteractionService;
     }
 
     public void setNotificationService(NotificationService notificationService) {
         this.notificationService = notificationService;
+    }
+
+    public void setCvJobMatchService(CvJobMatchService cvJobMatchService) {
+        this.cvJobMatchService = cvJobMatchService;
     }
 
     @Autowired
@@ -443,6 +451,10 @@ public class ApplicationService {
     }
 
     public ApplicationAiScoreResponse scoreApplicationAgainstJob(Long id) {
+        return scoreApplicationAgainstJob(id, false);
+    }
+
+    public ApplicationAiScoreResponse scoreApplicationAgainstJob(Long id, boolean forceRefresh) {
         Application application = applicationRepository.findById(id)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND, "Không tìm thấy hồ sơ ứng tuyển"));
@@ -457,8 +469,20 @@ public class ApplicationService {
             }
         }
 
-        // Chấm điểm on-demand thông qua CvAnalysisService
+        if (cvJobMatchService != null) {
+            return cvJobMatchService.matchApplication(id, forceRefresh);
+        }
+
+        // Fallback về CvAnalysisService nếu chưa bật CvJobMatchService
         return cvAnalysisService.scoreApplicationAgainstJob(id);
+    }
+
+    @Transactional(readOnly = true)
+    public ApplicationAiScoreResponse getSavedAiScore(Long id) {
+        if (cvJobMatchService == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Chưa có dữ liệu phân tích CV-Job");
+        }
+        return cvJobMatchService.getSavedMatchForApplication(id);
     }
 
     private void sendNotificationEmail(Application application, String newStatus) {
@@ -543,7 +567,11 @@ public class ApplicationService {
                 .collect(Collectors.toMap(Account::getId, Account::getEmail, (existing, replacement) -> existing));
     }
 
-    private ApplicationResponse toResponse(Application application, Map<Long, String> emailByAccountId) {
+    private ApplicationResponse toResponse(
+            Application application,
+            Map<Long, String> emailByAccountId,
+            Map<Long, CvJobMatch> matchesByAppId
+    ) {
         if (application == null) {
             return null;
         }
@@ -554,7 +582,27 @@ public class ApplicationService {
                 email = emailByAccountId.get(accountId);
             }
         }
-        return ApplicationResponse.fromEntity(application, email);
+        ApplicationResponse res = ApplicationResponse.fromEntity(application, email);
+        if (res != null && matchesByAppId != null && application.getId() != null) {
+            CvJobMatch match = matchesByAppId.get(application.getId());
+            if (match != null) {
+                res.setAiScoreStatus(match.getStatus());
+                res.setAiOverallScore(match.getOverallScore() != null ? match.getOverallScore().intValue() : null);
+            }
+        }
+        return res;
+    }
+
+    private Map<Long, CvJobMatch> fetchMatches(Collection<Application> applications) {
+        if (cvJobMatchService == null || applications == null || applications.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<Long> appIds = applications.stream()
+                .filter(Objects::nonNull)
+                .map(Application::getId)
+                .filter(Objects::nonNull)
+                .toList();
+        return cvJobMatchService.getMatchesByApplicationIds(appIds);
     }
 
     private List<ApplicationResponse> toResponseList(List<Application> applications) {
@@ -562,8 +610,9 @@ public class ApplicationService {
             return Collections.emptyList();
         }
         Map<Long, String> emails = fetchCandidateEmails(applications);
+        Map<Long, CvJobMatch> matches = fetchMatches(applications);
         return applications.stream()
-                .map(app -> toResponse(app, emails))
+                .map(app -> toResponse(app, emails, matches))
                 .toList();
     }
 
@@ -572,7 +621,8 @@ public class ApplicationService {
             return Page.empty(page != null ? page.getPageable() : Pageable.unpaged());
         }
         Map<Long, String> emails = fetchCandidateEmails(page.getContent());
-        return page.map(app -> toResponse(app, emails));
+        Map<Long, CvJobMatch> matches = fetchMatches(page.getContent());
+        return page.map(app -> toResponse(app, emails, matches));
     }
 
     private ApplicationResponse toSingleResponse(Application application) {

@@ -37,6 +37,7 @@ public class JobPostSpecification {
             if (!isAdmin && !isOwnerRecruiter) {
                 predicates.add(cb.equal(root.get("status"), "open"));
                 predicates.add(cb.equal(root.get("moderationStatus"), "APPROVED"));
+                predicates.add(cb.equal(root.get("company").get("status"), "approved"));
                 predicates.add(cb.or(
                         cb.isNull(root.get("applicationDeadline")),
                         cb.greaterThanOrEqualTo(root.get("applicationDeadline"), LocalDate.now())
@@ -92,9 +93,18 @@ public class JobPostSpecification {
                 predicates.add(cb.exists(addrSubquery));
             }
 
-            // 5. Working Mode (onsite, remote, hybrid)
+            // 5. Working Mode (onsite, remote, hybrid - hỗ trợ nhiều giá trị phân cách dấu phẩy)
             if (workingMode != null && !workingMode.isBlank()) {
-                predicates.add(cb.equal(cb.lower(root.get("workingMode")), workingMode.trim().toLowerCase()));
+                List<String> modes = java.util.Arrays.stream(workingMode.split(","))
+                        .map(String::trim)
+                        .filter(s -> !s.isEmpty())
+                        .map(String::toLowerCase)
+                        .toList();
+                if (modes.size() == 1) {
+                    predicates.add(cb.equal(cb.lower(root.get("workingMode")), modes.get(0)));
+                } else if (!modes.isEmpty()) {
+                    predicates.add(cb.lower(root.get("workingMode")).in(modes));
+                }
             }
 
             // 6. Salary Min & Max

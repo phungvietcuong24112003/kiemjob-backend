@@ -1,5 +1,6 @@
 package com.kiemjob.backend.dto.job;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.kiemjob.backend.dto.moderation.JobModerationResponse;
 import com.kiemjob.backend.entity.JobPost;
 import lombok.Getter;
@@ -18,6 +19,7 @@ public class JobPostResponse {
     private Long companyId;
     private String companyName;
     private String companyLogo;
+    private String companyMembershipTier;
 
     private Long categoryId;
     private String categoryName;
@@ -34,6 +36,7 @@ public class JobPostResponse {
     private BigDecimal salaryMax;
     private LocalDateTime postedAt;
 
+    @JsonProperty("isFeatured")
     private Boolean isFeatured = false;
     private LocalDateTime featuredUntil;
 
@@ -46,6 +49,7 @@ public class JobPostResponse {
 
     private java.util.List<JobAddressResponse> addresses = new java.util.ArrayList<>();
     private String location;
+    private java.util.List<String> requiredSkills = new java.util.ArrayList<>();
 
     private JobModerationResponse latestModeration;
 
@@ -62,6 +66,12 @@ public class JobPostResponse {
             response.setCompanyId(entity.getCompany().getId());
             response.setCompanyName(entity.getCompany().getName());
             response.setCompanyLogo(entity.getCompany().getLogoUrl());
+            Long spending = entity.getCompany().getTotalSpending();
+            response.setCompanyMembershipTier(
+                    spending != null
+                            ? com.kiemjob.backend.entity.Company.calculateMembershipTier(spending)
+                            : entity.getCompany().getMembershipTier()
+            );
         }
 
         if (entity.getCategory() != null) {
@@ -117,6 +127,12 @@ public class JobPostResponse {
         } else {
             response.setLocation("Chưa cập nhật địa điểm");
         }
+
+        response.setRequiredSkills(
+                entity.getRequiredSkills() != null
+                        ? new java.util.ArrayList<>(entity.getRequiredSkills())
+                        : new java.util.ArrayList<>()
+        );
 
         return response;
     }

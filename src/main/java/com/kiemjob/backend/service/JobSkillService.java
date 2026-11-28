@@ -28,6 +28,7 @@ public class JobSkillService {
     private final JobPostRepository jobPostRepository;
     private final SkillRepository skillRepository;
     private final CurrentUserService currentUserService;
+    private final com.kiemjob.backend.service.search.JobSearchIndexService jobSearchIndexService;
 
     // Thêm kỹ năng vào tin tuyển dụng
     @Transactional
@@ -51,9 +52,9 @@ public class JobSkillService {
         jobSkill.setDescription(normalizeDescription(request.getDescription()));
 
         try {
-            return JobSkillResponse.fromEntity(
-                    jobSkillRepository.saveAndFlush(jobSkill)
-            );
+            JobSkill saved = jobSkillRepository.saveAndFlush(jobSkill);
+            jobSearchIndexService.reindexJobPost(jobId);
+            return JobSkillResponse.fromEntity(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -104,9 +105,9 @@ public class JobSkillService {
         jobSkill.setDescription(normalizeDescription(request.getDescription()));
 
         try {
-            return JobSkillResponse.fromEntity(
-                    jobSkillRepository.saveAndFlush(jobSkill)
-            );
+            JobSkill saved = jobSkillRepository.saveAndFlush(jobSkill);
+            jobSearchIndexService.reindexJobPost(jobId);
+            return JobSkillResponse.fromEntity(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -124,6 +125,7 @@ public class JobSkillService {
         JobSkill jobSkill = findJobSkill(jobId, id);
         jobSkillRepository.delete(jobSkill);
         jobSkillRepository.flush();
+        jobSearchIndexService.reindexJobPost(jobId);
     }
 
     private JobPost findJobPost(Long jobId) {

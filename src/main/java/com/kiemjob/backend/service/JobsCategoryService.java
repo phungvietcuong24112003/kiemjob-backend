@@ -5,6 +5,8 @@ import com.kiemjob.backend.dto.job.JobsCategoryResponse;
 import com.kiemjob.backend.entity.JobsCategory;
 import com.kiemjob.backend.repository.JobsCategoryRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -18,8 +20,10 @@ import java.util.List;
 public class JobsCategoryService {
 
     private final JobsCategoryRepository jobsCategoryRepository;
+    private final com.kiemjob.backend.service.search.JobSearchIndexService jobSearchIndexService;
 
     // Thêm danh mục
+    @CacheEvict(value = "jobs_categories", allEntries = true)
     @Transactional
     public JobsCategoryResponse create(JobsCategoryRequest request) {
         String name = normalizeName(request.getName());
@@ -36,9 +40,9 @@ public class JobsCategoryService {
         category.setDescription(normalizeDescription(request.getDescription()));
 
         try {
-            return JobsCategoryResponse.fromEntity(
-                    jobsCategoryRepository.saveAndFlush(category)
-            );
+            JobsCategory saved = jobsCategoryRepository.saveAndFlush(category);
+            jobSearchIndexService.reindexByCategoryId(saved.getId());
+            return JobsCategoryResponse.fromEntity(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -48,6 +52,7 @@ public class JobsCategoryService {
     }
 
     // Lấy tất cả danh mục
+    @Cacheable(value = "jobs_categories", key = "'all'")
     @Transactional(readOnly = true)
     public List<JobsCategoryResponse> getAll() {
         return jobsCategoryRepository.findAllByOrderByNameAsc()
@@ -63,6 +68,7 @@ public class JobsCategoryService {
     }
 
     // Cập nhật danh mục
+    @CacheEvict(value = "jobs_categories", allEntries = true)
     @Transactional
     public JobsCategoryResponse update(
             Long id,
@@ -82,9 +88,9 @@ public class JobsCategoryService {
         category.setDescription(normalizeDescription(request.getDescription()));
 
         try {
-            return JobsCategoryResponse.fromEntity(
-                    jobsCategoryRepository.saveAndFlush(category)
-            );
+            JobsCategory saved = jobsCategoryRepository.saveAndFlush(category);
+            jobSearchIndexService.reindexByCategoryId(saved.getId());
+            return JobsCategoryResponse.fromEntity(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -94,6 +100,7 @@ public class JobsCategoryService {
     }
 
     // Xóa danh mục
+    @CacheEvict(value = "jobs_categories", allEntries = true)
     @Transactional
     public void delete(Long id) {
         JobsCategory category = findCategoryById(id);

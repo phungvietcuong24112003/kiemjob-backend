@@ -1,29 +1,28 @@
 package com.kiemjob.backend.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kiemjob.backend.dto.job.JobAddressResponse;
 import com.kiemjob.backend.dto.recommendation.RecommendedJobResponse;
 import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.entity.CandidateJobInteraction;
-import com.kiemjob.backend.entity.Cv;
-import com.kiemjob.backend.entity.CvAnalysis;
+import com.kiemjob.backend.entity.CandidateSearchHistory;
 import com.kiemjob.backend.entity.JobAddress;
 import com.kiemjob.backend.entity.JobPost;
 import com.kiemjob.backend.entity.JobSkill;
 import com.kiemjob.backend.repository.ApplicationRepository;
 import com.kiemjob.backend.repository.CandidateJobInteractionRepository;
 import com.kiemjob.backend.repository.CandidateRepository;
-import com.kiemjob.backend.repository.CvAnalysisRepository;
-import com.kiemjob.backend.repository.CvRepository;
+import com.kiemjob.backend.repository.CandidateSearchHistoryRepository;
 import com.kiemjob.backend.repository.JobAddressRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
 import com.kiemjob.backend.repository.JobSkillRepository;
-import lombok.Builder;
+import com.kiemjob.backend.service.redis.RedisService;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -35,6 +34,7 @@ import java.text.Normalizer;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -44,8 +44,22 @@ import java.util.stream.Collectors;
 @Transactional(readOnly = true)
 public class JobRecommendationService {
 
+    public record CachedRecommendationPage(
+            List<RecommendedJobResponse> content,
+            long totalElements,
+            int pageNumber,
+            int pageSize
+    ) implements java.io.Serializable {}
+
     private static final int POOL_SIZE = 200;
     private static final Pattern DIACRITICS_PATTERN = Pattern.compile("\\p{InCombiningDiacriticalMarks}+");
+    private static final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+
+    @Autowired(required = false)
+    private RedisService redisService;
+
+    @Autowired(required = false)
+    private CandidateSearchHistoryRepository searchHistoryRepository;
 
     private final JobPostRepository jobPostRepository;
     private final JobAddressRepository jobAddressRepository;
@@ -53,17 +67,38 @@ public class JobRecommendationService {
     private final CandidateRepository candidateRepository;
     private final CandidateJobInteractionRepository interactionRepository;
     private final ApplicationRepository applicationRepository;
-    private final CvRepository cvRepository;
-    private final CvAnalysisRepository cvAnalysisRepository;
 
     public Page<RecommendedJobResponse> getRecommendedJobs(Long accountId, Pageable pageable) {
-        Candidate candidate = null;
-        if (accountId != null) {
-            candidate = candidateRepository.findByAccountId(accountId).orElse(null);
+        // Khách chưa đăng nhập: không hiển thị gợi ý cá nhân hóa
+        if (accountId == null) {
+            return new PageImpl<>(List.of(), pageable, 0);
         }
 
-        // 1. Xây dựng Hồ sơ nhu cầu & sở thích ứng viên (CandidateInterestProfile)
+        String cacheKey = "rec:jobs:" + accountId + ":p" + pageable.getPageNumber() + ":s" + pageable.getPageSize();
+        if (redisService != null) {
+            try {
+                Object cachedObj = redisService.get(cacheKey);
+                if (cachedObj instanceof Map<?, ?> mapData) {
+                    CachedRecommendationPage cached = objectMapper.convertValue(mapData, CachedRecommendationPage.class);
+                    return new PageImpl<>(cached.content(), pageable, cached.totalElements());
+                } else if (cachedObj instanceof CachedRecommendationPage cached) {
+                    return new PageImpl<>(cached.content(), pageable, cached.totalElements());
+                }
+            } catch (Exception e) {
+                log.warn("[JobRecommendationService] Lỗi đọc cache recommendations '{}': {}", cacheKey, e.getMessage());
+            }
+        }
+
+        Candidate candidate = candidateRepository.findByAccountId(accountId).orElse(null);
+        if (candidate == null) {
+            return new PageImpl<>(List.of(), pageable, 0);
+        }
+
+        // 1. Xây dựng Hồ sơ hành vi quan tâm của ứng viên (thuần hành vi, không dựa trên CV)
         CandidateInterestProfile profile = buildInterestProfile(candidate);
+        if (!profile.hasBehaviorData()) {
+            return new PageImpl<>(List.of(), pageable, 0);
+        }
 
         // 2. Lấy danh sách công việc đang tuyển dụng (status = 'open', company 'approved', chưa hết hạn)
         List<JobPost> candidateJobs = jobPostRepository.findOpenJobsForRecommendation(PageRequest.of(0, POOL_SIZE));
@@ -84,16 +119,12 @@ public class JobRecommendationService {
         Map<Long, List<JobAddressResponse>> addressesByPostId = fetchAddressesByPostId(postIds);
         Map<Long, List<String>> skillsByPostId = fetchSkillsByPostId(postIds);
 
-        // 5. Chấm điểm từng công việc theo thang điểm 0 - 100
+        // 5. Chấm điểm từng công việc theo hành vi (0 - 100 điểm)
         List<ScoredJob> scoredJobs = new ArrayList<>();
-        boolean isColdStart = profile.isColdStart();
-
         for (JobPost job : candidateJobs) {
             List<JobAddressResponse> addresses = addressesByPostId.getOrDefault(job.getId(), List.of());
             List<String> skills = skillsByPostId.getOrDefault(job.getId(), List.of());
-
-            ScoredJob scored = scoreJob(job, addresses, skills, profile, isColdStart);
-            scoredJobs.add(scored);
+            scoredJobs.add(scoreJob(job, addresses, skills, profile));
         }
 
         // 6. Sắp xếp theo: Điểm tương thích giảm dần -> Tin nổi bật -> Ngày đăng mới nhất
@@ -125,89 +156,47 @@ public class JobRecommendationService {
             return RecommendedJobResponse.fromEntity(sj.job, addresses, sj.score, sj.reasons, skills);
         }).toList();
 
-        return new PageImpl<>(content, pageable, totalElements);
+        Page<RecommendedJobResponse> resultPage = new PageImpl<>(content, pageable, totalElements);
+        if (redisService != null) {
+            try {
+                redisService.set(
+                        cacheKey,
+                        new CachedRecommendationPage(content, totalElements, pageable.getPageNumber(), pageable.getPageSize()),
+                        10,
+                        TimeUnit.MINUTES
+                );
+            } catch (Exception e) {
+                log.warn("[JobRecommendationService] Lỗi ghi cache recommendations '{}': {}", cacheKey, e.getMessage());
+            }
+        }
+        return resultPage;
     }
 
     private CandidateInterestProfile buildInterestProfile(Candidate candidate) {
         CandidateInterestProfile profile = new CandidateInterestProfile();
-
-        if (candidate == null) {
-            return profile; // Khách vãng lai -> Cold start
-        }
-
         profile.setCandidateId(candidate.getId());
         profile.setProvinceId(candidate.getProvinceId());
 
-        // A. Danh sách công việc đã ứng tuyển
+        // A. Danh sách công việc đã ứng tuyển (để loại trừ khỏi gợi ý)
         List<Application> applications = applicationRepository
                 .findByCv_Candidate_IdOrderByAppliedAtDesc(candidate.getId());
         Set<Long> appliedIds = applications.stream()
+                .filter(a -> a.getJobPost() != null)
                 .map(a -> a.getJobPost().getId())
                 .collect(Collectors.toSet());
         profile.setAppliedJobIds(appliedIds);
 
-        // B. Nguồn 1: Hồ sơ CV phân tích AI mới nhất
-        List<Cv> cvs = cvRepository.findByCandidate_IdOrderByIdDesc(candidate.getId());
-        for (Cv cv : cvs) {
-            Optional<CvAnalysis> analysisOpt = cvAnalysisRepository.findByCv_Id(cv.getId());
-            if (analysisOpt.isPresent()) {
-                CvAnalysis analysis = analysisOpt.get();
-                if ("completed".equalsIgnoreCase(analysis.getAnalysisStatus()) && analysis.getParsedData() != null) {
-                    JsonNode searchProfile = analysis.getParsedData().path("searchProfile");
-
-                    // Chức danh công việc mục tiêu
-                    JsonNode jobTitles = searchProfile.path("jobTitles");
-                    if (jobTitles.isArray()) {
-                        for (JsonNode t : jobTitles) {
-                            if (!t.asText().isBlank()) {
-                                profile.getTargetTitles().add(t.asText().trim());
-                            }
-                        }
-                    }
-
-                    // Kỹ năng chuyên môn
-                    JsonNode skills = searchProfile.path("skills");
-                    if (skills.isArray()) {
-                        for (JsonNode s : skills) {
-                            if (!s.asText().isBlank()) {
-                                profile.getSkills().add(s.asText().trim());
-                            }
-                        }
-                    }
-
-                    // Cấp bậc
-                    String seniority = searchProfile.path("seniority").asText();
-                    if (seniority != null && !seniority.isBlank()) {
-                        profile.setSeniority(seniority.trim().toLowerCase());
-                    }
-
-                    // Ngành nghề
-                    String industry = searchProfile.path("industry").asText();
-                    if (industry != null && !industry.isBlank()) {
-                        profile.setIndustry(industry.trim());
-                    }
-
-                    profile.setHasCvData(true);
-                    break; // Lấy kết quả phân tích CV mới nhất
-                }
-            }
-        }
-
-        // Bổ sung headline của Candidate nếu có
-        if (candidate.getHeadline() != null && !candidate.getHeadline().isBlank()) {
-            profile.getTargetTitles().add(candidate.getHeadline().trim());
-        }
-
-        // C. Nguồn 2: Tối đa 50 hành vi tương tác gần nhất
+        // B. Hành vi tương tác tin tuyển dụng gần nhất (tối đa 50)
         List<CandidateJobInteraction> interactions = interactionRepository
                 .findTop50ByCandidate_IdOrderByCreatedAtDesc(candidate.getId());
 
         LocalDateTime now = LocalDateTime.now();
+        List<Long> interactedJobIds = new ArrayList<>();
         for (CandidateJobInteraction inter : interactions) {
             JobPost post = inter.getJobPost();
             if (post == null) continue;
 
-            // Hệ số suy giảm theo thời gian: w = 1 / (1 + 0.05 * days_ago)
+            interactedJobIds.add(post.getId());
             long daysAgo = Math.max(0, ChronoUnit.DAYS.between(inter.getCreatedAt(), now));
             double decay = 1.0 / (1.0 + 0.05 * daysAgo);
 
@@ -219,22 +208,51 @@ public class JobRecommendationService {
             };
             double points = basePoints * decay;
 
-            // Cộng dồn trọng số ngành nghề
             if (post.getCategory() != null) {
                 profile.getCategoryWeights().merge(post.getCategory().getId(), points, Double::sum);
             }
 
-            // Cộng dồn hình thức làm việc
             if (post.getWorkingMode() != null) {
                 profile.getWorkingModeWeights().merge(post.getWorkingMode().toLowerCase(), points, Double::sum);
             }
 
-            // Ghi nhận các từ khóa chức danh ứng viên hay xem
-            if (post.getTitle() != null) {
+            if (post.getTitle() != null && !post.getTitle().isBlank()) {
                 profile.getInteractedTitles().add(post.getTitle());
             }
 
+            if (post.getRequiredSkills() != null) {
+                for (String s : post.getRequiredSkills()) {
+                    if (s != null && !s.isBlank()) {
+                        profile.getBehaviorSkills().add(s.trim());
+                    }
+                }
+            }
+
             profile.setHasInteractionData(true);
+        }
+
+        // Bổ sung kỹ năng từ bảng job_skills của các tin đã tương tác
+        if (!interactedJobIds.isEmpty()) {
+            Map<Long, List<String>> interactedSkillsMap = fetchSkillsByPostId(interactedJobIds);
+            interactedSkillsMap.values().forEach(list -> {
+                for (String skillName : list) {
+                    if (skillName != null && !skillName.isBlank()) {
+                        profile.getBehaviorSkills().add(skillName.trim());
+                    }
+                }
+            });
+        }
+
+        // C. Lịch sử từ khóa tìm kiếm gần đây của ứng viên
+        if (searchHistoryRepository != null) {
+            List<CandidateSearchHistory> searchHistories = searchHistoryRepository
+                    .findTop5ByCandidate_IdOrderBySearchedAtDesc(candidate.getId());
+            for (CandidateSearchHistory sh : searchHistories) {
+                if (sh.getKeyword() != null && !sh.getKeyword().isBlank()) {
+                    profile.getSearchKeywords().add(sh.getKeyword().trim());
+                    profile.setHasSearchHistory(true);
+                }
+            }
         }
 
         return profile;
@@ -244,93 +262,66 @@ public class JobRecommendationService {
             JobPost job,
             List<JobAddressResponse> addresses,
             List<String> jobSkills,
-            CandidateInterestProfile profile,
-            boolean isColdStart
+            CandidateInterestProfile profile
     ) {
         List<String> reasons = new ArrayList<>();
-
-        if (isColdStart) {
-            // Trường hợp người dùng mới hoặc khách: Cold Start
-            int score = 75;
-            if (Boolean.TRUE.equals(job.getIsFeatured())) {
-                score += 15; // 90
-                reasons.add("Việc làm nổi bật được nhiều ứng viên quan tâm");
-            } else {
-                reasons.add("Việc làm mới đăng tuyển đang mở nhận hồ sơ");
-            }
-
-            // Khớp địa điểm nếu ứng viên có tỉnh/thành
-            if (profile.getProvinceId() != null && hasMatchingProvince(addresses, profile.getProvinceId())) {
-                score += 5;
-                reasons.add("Địa điểm làm việc phù hợp với khu vực của bạn");
-            } else if ("remote".equalsIgnoreCase(job.getWorkingMode())) {
-                reasons.add("Hình thức làm việc từ xa (Remote)");
-            }
-
-            return new ScoredJob(job, Math.min(score, 95), reasons);
-        }
-
-        // ==========================================
-        // TÍNH ĐIỂM CHI TIẾT (0 - 100 ĐIỂM)
-        // ==========================================
         double totalScore = 0.0;
 
-        // 1. Phù hợp Chức danh & Ngành nghề (Tối đa 40 điểm)
-        double titleScore = 0.0;
+        // 1. Nhóm ngành nghề đã quan tâm (Tối đa 30 điểm)
         Long jobCategoryId = job.getCategory() != null ? job.getCategory().getId() : null;
-
-        // A. Ngành nghề (Tối đa 15 điểm)
         if (jobCategoryId != null && profile.getCategoryWeights().containsKey(jobCategoryId)) {
             double catWeight = profile.getCategoryWeights().get(jobCategoryId);
-            titleScore += Math.min(15.0, 8.0 + catWeight * 1.5);
+            totalScore += Math.min(30.0, 14.0 + catWeight * 2.5);
             reasons.add("Đúng nhóm ngành nghề bạn thường xuyên quan tâm");
-        } else if (profile.getIndustry() != null && job.getCategory() != null
-                && containsIgnoreCaseNormalized(job.getCategory().getName(), profile.getIndustry())) {
-            titleScore += 12.0;
-            reasons.add("Phù hợp với chuyên ngành trong CV của bạn");
+        } else {
+            totalScore += 6.0;
         }
 
-        // B. Khớp từ khóa chức danh (Tối đa 25 điểm)
+        // 2. Khớp từ khóa tìm kiếm gần đây & tiêu đề tin đã xem/tương tác (Tối đa 35 điểm)
         String jobTitleNorm = normalizeText(job.getTitle());
-        double bestTitleMatch = 0.0;
-        String matchedTitleName = null;
-
-        // So khớp với Target Titles trong CV
-        for (String targetTitle : profile.getTargetTitles()) {
-            double match = calculateKeywordOverlap(jobTitleNorm, normalizeText(targetTitle));
-            if (match > bestTitleMatch) {
-                bestTitleMatch = match;
-                matchedTitleName = targetTitle;
+        double bestSearchMatch = 0.0;
+        String matchedKeyword = null;
+        for (String kw : profile.getSearchKeywords()) {
+            double match = calculateKeywordOverlap(jobTitleNorm, normalizeText(kw));
+            if (match > bestSearchMatch) {
+                bestSearchMatch = match;
+                matchedKeyword = kw;
             }
         }
 
-        // So khớp với chức danh từ lịch sử tương tác
+        double bestInteractedTitleMatch = 0.0;
         for (String interactedTitle : profile.getInteractedTitles()) {
-            double match = calculateKeywordOverlap(jobTitleNorm, normalizeText(interactedTitle)) * 0.9;
-            if (match > bestTitleMatch) {
-                bestTitleMatch = match;
+            double match = calculateKeywordOverlap(jobTitleNorm, normalizeText(interactedTitle));
+            if (match > bestInteractedTitleMatch) {
+                bestInteractedTitleMatch = match;
             }
         }
 
-        double tokenScore = Math.min(25.0, bestTitleMatch * 25.0);
-        titleScore += tokenScore;
-        if (tokenScore >= 12.0 && matchedTitleName != null) {
-            reasons.add("Phù hợp với vị trí " + matchedTitleName + " của bạn");
-        }
-        totalScore += Math.min(40.0, titleScore);
+        double bestTextMatch = Math.max(bestSearchMatch, bestInteractedTitleMatch * 0.9);
+        double titleScore = Math.min(35.0, 8.0 + bestTextMatch * 27.0);
+        totalScore += titleScore;
 
-        // 2. Phù hợp Kỹ năng (Tối đa 25 điểm)
-        double skillScore = 0.0;
-        List<String> matchedSkills = new ArrayList<>();
-        if (!jobSkills.isEmpty() && !profile.getSkills().isEmpty()) {
-            Set<String> candidateSkillsNorm = profile.getSkills().stream()
+        if (bestSearchMatch >= 0.45 && matchedKeyword != null) {
+            reasons.add("Phù hợp với từ khóa bạn vừa tìm: \"" + matchedKeyword + "\"");
+        } else if (bestInteractedTitleMatch >= 0.45) {
+            reasons.add("Tương đồng với các vị trí bạn đã xem gần đây");
+        }
+
+        // 3. Kỹ năng xuất hiện trong các tin bạn đã tương tác (Tối đa 20 điểm)
+        List<String> candidateJobSkills = !jobSkills.isEmpty()
+                ? jobSkills
+                : (job.getRequiredSkills() != null ? job.getRequiredSkills() : List.of());
+
+        if (!candidateJobSkills.isEmpty() && !profile.getBehaviorSkills().isEmpty()) {
+            Set<String> behaviorSkillsNorm = profile.getBehaviorSkills().stream()
                     .map(this::normalizeText)
                     .collect(Collectors.toSet());
 
-            for (String js : jobSkills) {
+            List<String> matchedSkills = new ArrayList<>();
+            for (String js : candidateJobSkills) {
                 String jsNorm = normalizeText(js);
-                for (String csNorm : candidateSkillsNorm) {
-                    if (jsNorm.contains(csNorm) || csNorm.contains(jsNorm)) {
+                for (String bsNorm : behaviorSkillsNorm) {
+                    if (jsNorm.contains(bsNorm) || bsNorm.contains(jsNorm)) {
                         matchedSkills.add(js);
                         break;
                     }
@@ -338,61 +329,40 @@ public class JobRecommendationService {
             }
 
             if (!matchedSkills.isEmpty()) {
-                double matchRatio = (double) matchedSkills.size() / Math.max(1, jobSkills.size());
-                skillScore = Math.min(25.0, 10.0 + matchRatio * 15.0);
-                reasons.add("Khớp các kỹ năng: " + matchedSkills.stream().limit(3).collect(Collectors.joining(", ")));
+                double ratio = (double) matchedSkills.size() / Math.max(1, candidateJobSkills.size());
+                totalScore += Math.min(20.0, 10.0 + ratio * 10.0);
+                reasons.add("Có kỹ năng bạn quan tâm: " + matchedSkills.stream().limit(3).collect(Collectors.joining(", ")));
             } else {
-                skillScore = 5.0; // Điểm cơ bản
+                totalScore += 5.0;
             }
         } else {
-            // Không có tag kỹ năng, cho điểm cơ sở
-            skillScore = profile.isHasCvData() ? 10.0 : 8.0;
+            totalScore += 8.0;
         }
-        totalScore += skillScore;
 
-        // 3. Phù hợp Địa điểm (Tối đa 15 điểm)
-        double locationScore = 0.0;
-        if ("remote".equalsIgnoreCase(job.getWorkingMode())) {
-            locationScore = 15.0;
-            reasons.add("Hình thức làm việc từ xa (Remote)");
+        // 4. Địa điểm & Hình thức làm việc (Tối đa 10 điểm)
+        if (job.getWorkingMode() != null && profile.getWorkingModeWeights().containsKey(job.getWorkingMode().toLowerCase())) {
+            totalScore += 10.0;
+            if ("remote".equalsIgnoreCase(job.getWorkingMode())) {
+                reasons.add("Hình thức làm việc từ xa (Remote)");
+            }
         } else if (profile.getProvinceId() != null && hasMatchingProvince(addresses, profile.getProvinceId())) {
-            locationScore = 15.0;
+            totalScore += 9.0;
             reasons.add("Địa điểm làm việc phù hợp với khu vực của bạn");
         } else {
-            locationScore = 6.0;
+            totalScore += 5.0;
         }
-        totalScore += locationScore;
 
-        // 4. Phù hợp Cấp bậc & Kinh nghiệm (Tối đa 10 điểm)
-        double levelScore = 6.0;
-        if (profile.getSeniority() != null && !profile.getSeniority().isBlank()) {
-            if (jobTitleNorm.contains(profile.getSeniority())) {
-                levelScore = 10.0;
-                reasons.add("Cấp bậc phù hợp với kinh nghiệm của bạn");
-            }
-        }
-        totalScore += levelScore;
-
-        // 5. Phù hợp Hình thức làm việc (Tối đa 10 điểm)
-        double modeScore = 6.0;
-        if (job.getWorkingMode() != null && profile.getWorkingModeWeights().containsKey(job.getWorkingMode().toLowerCase())) {
-            modeScore = 10.0;
-        }
-        totalScore += modeScore;
-
-        // 6. Điểm cộng ưu tiên cho tin nổi bật (Featured Boost: +5 điểm)
+        // 5. Điểm cộng ưu tiên cho tin nổi bật (+5 điểm)
         if (Boolean.TRUE.equals(job.getIsFeatured())) {
             totalScore += 5.0;
             reasons.add("Tin tuyển dụng nổi bật");
         }
 
-        // Đảm bảo điểm nằm trong khoảng 45 - 98
         int finalScore = (int) Math.round(totalScore);
         finalScore = Math.max(45, Math.min(98, finalScore));
 
-        // Nếu danh sách lý do đang trống, thêm lý do mặc định
         if (reasons.isEmpty()) {
-            reasons.add("Công việc phù hợp với xu hướng tuyển dụng hiện tại");
+            reasons.add("Dựa trên hoạt động tìm kiếm và xem tin gần đây của bạn");
         }
 
         return new ScoredJob(job, finalScore, reasons);
@@ -404,6 +374,7 @@ public class JobRecommendationService {
     }
 
     private Map<Long, List<JobAddressResponse>> fetchAddressesByPostId(List<Long> postIds) {
+        if (postIds == null || postIds.isEmpty()) return Map.of();
         List<JobAddress> allAddresses = jobAddressRepository.findByJobPost_IdIn(postIds);
         return allAddresses.stream().map(ja -> JobAddressResponse.builder()
                 .id(ja.getId())
@@ -416,6 +387,7 @@ public class JobRecommendationService {
     }
 
     private Map<Long, List<String>> fetchSkillsByPostId(List<Long> postIds) {
+        if (postIds == null || postIds.isEmpty()) return Map.of();
         List<JobSkill> allJobSkills = jobSkillRepository.findByJobPost_IdIn(postIds);
         return allJobSkills.stream()
                 .filter(js -> js.getJobPost() != null && js.getSkill() != null)
@@ -447,31 +419,24 @@ public class JobRecommendationService {
         return normalized.toLowerCase(Locale.ROOT).replace("đ", "d").trim();
     }
 
-    private boolean containsIgnoreCaseNormalized(String source, String target) {
-        if (source == null || target == null) return false;
-        return normalizeText(source).contains(normalizeText(target));
-    }
-
     @Getter
     @Setter
     public static class CandidateInterestProfile {
         private Long candidateId;
         private Long provinceId;
-        private String seniority;
-        private String industry;
-        private boolean hasCvData = false;
         private boolean hasInteractionData = false;
+        private boolean hasSearchHistory = false;
 
-        private Set<String> targetTitles = new HashSet<>();
-        private Set<String> skills = new HashSet<>();
+        private Set<String> searchKeywords = new LinkedHashSet<>();
+        private Set<String> behaviorSkills = new HashSet<>();
         private Set<String> interactedTitles = new HashSet<>();
         private Set<Long> appliedJobIds = new HashSet<>();
 
         private Map<Long, Double> categoryWeights = new HashMap<>();
         private Map<String, Double> workingModeWeights = new HashMap<>();
 
-        public boolean isColdStart() {
-            return !hasCvData && !hasInteractionData;
+        public boolean hasBehaviorData() {
+            return hasInteractionData || hasSearchHistory;
         }
     }
 

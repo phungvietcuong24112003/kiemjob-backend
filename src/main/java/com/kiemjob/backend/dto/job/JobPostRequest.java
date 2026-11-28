@@ -74,4 +74,10 @@ public class JobPostRequest {
     private Boolean submitForReview = true;
 
     private java.util.List<JobAddressRequest> addresses;
+
+    @Size(max = 15, message = "Tối đa 15 kỹ năng yêu cầu")
+    private java.util.List<
+            @NotBlank(message = "Tên kỹ năng không được để trống")
+            @Size(max = 60, message = "Tên kỹ năng tối đa 60 ký tự")
+            String> requiredSkills;
 }

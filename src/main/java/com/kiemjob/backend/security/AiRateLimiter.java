@@ -1,7 +1,9 @@
 package com.kiemjob.backend.security;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
@@ -9,11 +11,13 @@ import org.springframework.web.server.ResponseStatusException;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Bộ giới hạn tần suất gọi AI (AI Rate Limiter) theo định danh người dùng (User ID / Email / IP).
- * Áp dụng thuật toán Fixed Window Counter có thể cấu hình thời gian cửa sổ và số lượt gọi qua application.properties.
+ * - Ưu tiên sử dụng Redis String Atomic Counter (INCR + EXPIRE).
+ * - Tự động fallback về in-memory ConcurrentHashMap nếu Redis chưa cấu hình hoặc mất kết nối (Fail-Open).
  */
 @Slf4j
 @Component
@@ -25,17 +29,26 @@ public class AiRateLimiter {
     @Value("${app.ai.rate-limit.window-seconds:60}")
     private int windowSeconds;
 
-    private final ConcurrentMap<String, RequestCounter> userCounts = new ConcurrentHashMap<>();
+    @Autowired(required = false)
+    private StringRedisTemplate stringRedisTemplate;
+
+    // Bộ nhớ đệm dự phòng (Fallback khi Redis không khả dụng)
+    private final ConcurrentMap<String, RequestCounter> fallbackCounts = new ConcurrentHashMap<>();
 
     private record RequestCounter(long windowStartSecond, AtomicInteger count) {}
 
     public AiRateLimiter() {
     }
 
-    // Constructor phục vụ test hoặc custom cấu hình
     public AiRateLimiter(int maxRequestsPerMinute, int windowSeconds) {
         this.maxRequestsPerMinute = maxRequestsPerMinute;
         this.windowSeconds = windowSeconds;
+    }
+
+    public AiRateLimiter(int maxRequestsPerMinute, int windowSeconds, StringRedisTemplate stringRedisTemplate) {
+        this.maxRequestsPerMinute = maxRequestsPerMinute;
+        this.windowSeconds = windowSeconds;
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     /**
@@ -46,12 +59,36 @@ public class AiRateLimiter {
             userIdentifier = "anonymous";
         }
 
-        long nowSecond = Instant.now().getEpochSecond();
+        String normalizedId = userIdentifier.trim().toLowerCase();
         long windowSize = Math.max(1, windowSeconds);
+
+        // 1. Thử dùng Redis nếu có kết nối
+        if (stringRedisTemplate != null) {
+            String redisKey = "rl:ai:user:" + normalizedId;
+            try {
+                Long count = stringRedisTemplate.opsForValue().increment(redisKey);
+                if (count != null && count == 1) {
+                    stringRedisTemplate.expire(redisKey, windowSize, TimeUnit.SECONDS);
+                }
+
+                if (count != null) {
+                    boolean allowed = count <= maxRequestsPerMinute;
+                    if (!allowed) {
+                        log.warn("AI Rate limit exceeded [Redis] for user: {} (Count: {}/{} in window {}s)",
+                                normalizedId, count, maxRequestsPerMinute, windowSize);
+                    }
+                    return allowed;
+                }
+            } catch (Exception ex) {
+                log.warn("[AiRateLimiter] Lỗi Redis ({}), chuyển sang fallback in-memory", ex.getMessage());
+            }
+        }
+
+        // 2. Fallback in-memory
+        long nowSecond = Instant.now().getEpochSecond();
         long currentWindow = nowSecond / windowSize;
 
-        String key = userIdentifier.trim().toLowerCase();
-        RequestCounter counter = userCounts.compute(key, (k, existing) -> {
+        RequestCounter counter = fallbackCounts.compute(normalizedId, (k, existing) -> {
             if (existing == null || existing.windowStartSecond() != currentWindow) {
                 return new RequestCounter(currentWindow, new AtomicInteger(1));
             }
@@ -61,13 +98,12 @@ public class AiRateLimiter {
 
         boolean allowed = counter.count().get() <= maxRequestsPerMinute;
         if (!allowed) {
-            log.warn("AI Rate limit exceeded for user/identifier: {} (Count: {}/{} in window {}s)",
-                    userIdentifier, counter.count().get(), maxRequestsPerMinute, windowSize);
+            log.warn("AI Rate limit exceeded [Memory Fallback] for user: {} (Count: {}/{} in window {}s)",
+                    normalizedId, counter.count().get(), maxRequestsPerMinute, windowSize);
         }
 
-        // Định kỳ dọn dẹp các window cũ để chống rò rỉ bộ nhớ
-        if (userCounts.size() > 5000) {
-            userCounts.entrySet().removeIf(e -> e.getValue().windowStartSecond() < currentWindow);
+        if (fallbackCounts.size() > 5000) {
+            fallbackCounts.entrySet().removeIf(e -> e.getValue().windowStartSecond() < currentWindow);
         }
 
         return allowed;
@@ -91,7 +127,13 @@ public class AiRateLimiter {
      */
     public void reset(String userIdentifier) {
         if (userIdentifier != null) {
-            userCounts.remove(userIdentifier.trim().toLowerCase());
+            String normalizedId = userIdentifier.trim().toLowerCase();
+            if (stringRedisTemplate != null) {
+                try {
+                    stringRedisTemplate.delete("rl:ai:user:" + normalizedId);
+                } catch (Exception ignored) {}
+            }
+            fallbackCounts.remove(normalizedId);
         }
     }
 
@@ -103,4 +145,5 @@ public class AiRateLimiter {
         return windowSeconds;
     }
 }
+
 
