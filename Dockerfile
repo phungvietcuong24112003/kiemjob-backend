@@ -40,6 +40,13 @@ USER spring:spring
 # Expose cổng mặc định của Spring Boot
 EXPOSE 8080
 
+# Healthcheck cho Docker / Docker Compose (dùng wget có sẵn trên Alpine)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/actuator/health >/dev/null || exit 1
+
+# Mặc định chạy profile prod trong container (tránh kết nối nhầm localhost)
+ENV SPRING_PROFILES_ACTIVE=prod
+
 # Cấu hình JVM tối ưu cho Docker / ECS Fargate container (nhận biết cgroups giới hạn RAM)
 ENV JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djava.security.egd=file:/dev/./urandom"
 

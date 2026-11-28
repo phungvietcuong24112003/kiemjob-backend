@@ -58,8 +58,8 @@ public class GoogleAuthService {
             AuthService authService,
             JwtService jwtService,
             ObjectMapper objectMapper,
-            @Value("${google.client-id:577538603657-nh9gmr1jb6cnlmjtdscje6bpdf01esbr.apps.googleusercontent.com}") String clientId,
-            @Value("${google.client-secret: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}") String clientSecret
+            @Value("${google.client-id:}") String clientId,
+            @Value("${google.client-secret:}") String clientSecret
     ) {
         this.accountRepository = accountRepository;
         this.accountIdentityRepository = accountIdentityRepository;
@@ -69,6 +69,9 @@ public class GoogleAuthService {
         this.objectMapper = objectMapper;
         this.clientId = clientId;
         this.clientSecret = clientSecret;
+        if (isBlank(clientId) || isBlank(clientSecret)) {
+            log.warn("[GoogleAuthService] Chưa cấu hình đầy đủ GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET. Đăng nhập Google OAuth sẽ không khả dụng.");
+        }
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
@@ -78,6 +81,9 @@ public class GoogleAuthService {
     public LoginResult loginWithGoogle(GoogleLoginRequest request) {
         if (request == null || (isBlank(request.code()) && isBlank(request.idToken()) && isBlank(request.accessToken()))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Thiếu thông tin xác thực Google (code, idToken hoặc accessToken).");
+        }
+        if (isBlank(clientId) || isBlank(clientSecret)) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Chưa cấu hình Google OAuth (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET).");
         }
 
         GoogleUserProfile profile = resolveGoogleProfile(request);

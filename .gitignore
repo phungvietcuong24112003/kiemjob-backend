@@ -36,6 +36,8 @@ build/
 .env
 .env.*
 !.env.example
+!.env.prod.example
+.env.prod
 application-local.properties
 **/application-local.properties
 

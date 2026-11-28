@@ -4,6 +4,13 @@ target/
 .env
 .env.*
 !.env.example
+!.env.prod.example
+.env.prod
+docker-compose.yml
+src/main/resources/application-local.properties
+**/application-local.properties
+uploads/
+**/uploads/
 *.log
 .idea/
 .vscode/

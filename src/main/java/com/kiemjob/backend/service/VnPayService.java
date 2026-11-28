@@ -68,39 +68,45 @@ public class VnPayService {
         this(null, null, null, null, null, null, null);
     }
 
-    @Value("${vnpay.tmn-code:RPG3R6C5}")
+    @Value("${vnpay.tmn-code:}")
     private String fallbackTmnCode;
 
-    @Value("${vnpay.hash-secret:KXYUHSDBVAKZVXPFSZSJXBJQZXNHLICS}")
+    @Value("${vnpay.hash-secret:}")
     private String fallbackHashSecret;
 
-    @Value("${vnpay.payment-url:https://sandbox.vnpayment.vn/paymentv2/vpcpay.html}")
+    @Value("${vnpay.payment-url:}")
     private String fallbackPayUrl;
 
-    @Value("${vnpay.return-url:http://localhost:8080/api/payments/vnpay/return}")
+    @Value("${vnpay.return-url:}")
     private String fallbackReturnUrl;
 
     private static final DateTimeFormatter VNPAY_DATE_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
+    private String requireConfig(String primary, String fallback, String envName) {
+        if (primary != null && !primary.isBlank()) {
+            return primary;
+        }
+        if (fallback != null && !fallback.isBlank()) {
+            return fallback;
+        }
+        throw new IllegalStateException("Chưa cấu hình VNPay: thiếu biến môi trường " + envName);
+    }
+
     public String getTmnCode() {
-        return (vnPayConfig != null && vnPayConfig.getTmnCode() != null && !vnPayConfig.getTmnCode().isBlank())
-                ? vnPayConfig.getTmnCode() : fallbackTmnCode;
+        return requireConfig(vnPayConfig != null ? vnPayConfig.getTmnCode() : null, fallbackTmnCode, "VNPAY_TMN_CODE");
     }
 
     public String getHashSecret() {
-        return (vnPayConfig != null && vnPayConfig.getHashSecret() != null && !vnPayConfig.getHashSecret().isBlank())
-                ? vnPayConfig.getHashSecret() : fallbackHashSecret;
+        return requireConfig(vnPayConfig != null ? vnPayConfig.getHashSecret() : null, fallbackHashSecret, "VNPAY_HASH_SECRET");
     }
 
     public String getPayUrl() {
-        return (vnPayConfig != null && vnPayConfig.getPaymentUrl() != null && !vnPayConfig.getPaymentUrl().isBlank())
-                ? vnPayConfig.getPaymentUrl() : fallbackPayUrl;
+        return requireConfig(vnPayConfig != null ? vnPayConfig.getPaymentUrl() : null, fallbackPayUrl, "VNPAY_PAYMENT_URL");
     }
 
     public String getReturnUrl() {
-        return (vnPayConfig != null && vnPayConfig.getReturnUrl() != null && !vnPayConfig.getReturnUrl().isBlank())
-                ? vnPayConfig.getReturnUrl() : fallbackReturnUrl;
+        return requireConfig(vnPayConfig != null ? vnPayConfig.getReturnUrl() : null, fallbackReturnUrl, "VNPAY_RETURN_URL");
     }
 
     /**
