@@ -5,6 +5,7 @@ import com.kiemjob.backend.dto.cvsearch.CvSearchRequest;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.CvSearchResult;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.SearchFilters;
+import com.kiemjob.backend.service.ai.PythonMatchingClient;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
 import org.junit.jupiter.api.BeforeEach;
@@ -190,5 +191,107 @@ class CvSearchServiceTest {
         assertThat(response.getResults()).hasSize(1);
         assertThat(response.getResults().get(0).getFullName()).isEqualTo("Phùng Việt Cường");
         assertThat(response.getResults().get(0).getMatchScore()).isGreaterThanOrEqualTo(35);
+    }
+
+    @Test
+    @DisplayName("AI Chat Search: Lọc AND/OR bắt buộc, cộng điểm preferred, giới hạn tối đa 10 CV ngẫu nhiên")
+    void testAiChatSearch_AndOrHardGateAndMax10Random() {
+        PythonMatchingClient mockClient = mock(PythonMatchingClient.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonMatchingClient", mockClient);
+
+        PythonMatchingClient.ParsedQueryData aiData = new PythonMatchingClient.ParsedQueryData(
+                "SEARCH_CANDIDATES",
+                null,
+                "Backend Developer",
+                List.of("Backend Developer"),
+                List.of(
+                        new PythonMatchingClient.ParsedSkillGroup("AND", List.of("docker")),
+                        new PythonMatchingClient.ParsedSkillGroup("OR", List.of("java", "kotlin"))
+                ),
+                List.of("kubernetes"),
+                null,
+                "Đà Nẵng",
+                null,
+                null,
+                null,
+                null,
+                false,
+                null,
+                0.92
+        );
+        when(mockClient.parseSearchQuery(anyString()))
+                .thenReturn(new PythonMatchingClient.QueryParseOutcome("AI", aiData));
+
+        // Tạo 15 CV đạt điều kiện (java + docker) và 1 CV thiếu docker (bị loại bởi AND gate)
+        List<Object[]> rows = new java.util.ArrayList<>();
+        for (int i = 1; i <= 15; i++) {
+            String k8s = (i % 2 == 0) ? ", \"kubernetes\"" : "";
+            String json = """
+                    {"searchProfile":{"skills":["java","docker"%s],"yearsExperience":3.0,"jobTitles":["backend developer"]}}
+                    """.formatted(k8s);
+            rows.add(new Object[] {
+                    (long) i, (long) (100 + i), "Ứng viên " + i, "Backend Developer", null,
+                    "Hà Nội", json, "Backend Developer Java Docker", new BigDecimal("80.0")
+            });
+        }
+        String missingDockerJson = """
+                {"searchProfile":{"skills":["java"],"yearsExperience":5.0,"jobTitles":["backend developer"]}}
+                """;
+        rows.add(new Object[] {
+                99L, 999L, "Thiếu Docker", "Backend Developer", null,
+                "Hà Nội", missingDockerJson, "Backend Developer chỉ biết Java", new BigDecimal("95.0")
+        });
+
+        when(nativeQuery.getResultList()).thenReturn(rows);
+
+        CvSearchRequest request = CvSearchRequest.builder()
+                .query("Tìm Backend Developer biết Java hoặc Kotlin, có Docker, ưu tiên Kubernetes làm việc tại Đà Nẵng")
+                .build();
+
+        CvSearchResponse response = cvSearchService.search(request);
+
+        assertThat(response.getParseSource()).isEqualTo("AI");
+        assertThat(response.isNeedsClarification()).isFalse();
+        assertThat(response.getParsedFilters().getWorkLocation()).isEqualTo("Đà Nẵng");
+        assertThat(response.getParsedFilters().getCandidateLocation()).isNull();
+        assertThat(response.getNoticeMessage()).contains("Đà Nẵng");
+        assertThat(response.getTotalFound()).isEqualTo(15);
+        assertThat(response.getResults()).hasSize(10);
+        assertThat(response.getResults()).noneMatch(r -> r.getCvId().equals(99L));
+    }
+
+    @Test
+    @DisplayName("AI Chat Search: Câu mơ hồ -> CLARIFY_NEEDED và không query DB; Timeout -> JAVA_FALLBACK_TIMEOUT")
+    void testAiChatSearch_ClarifyAndTimeoutFallback() {
+        PythonMatchingClient mockClient = mock(PythonMatchingClient.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonMatchingClient", mockClient);
+
+        // 1. Câu mơ hồ
+        PythonMatchingClient.ParsedQueryData clarifyData = new PythonMatchingClient.ParsedQueryData(
+                "CLARIFY_NEEDED", null, null, List.of(), List.of(), List.of(),
+                null, null, null, null, null, null,
+                true, "Vui lòng nêu rõ vị trí hoặc kỹ năng.", 0.1
+        );
+        when(mockClient.parseSearchQuery("Tìm người giúp tôi"))
+                .thenReturn(new PythonMatchingClient.QueryParseOutcome("AI", clarifyData));
+
+        CvSearchResponse clarifyResp = cvSearchService.search(
+                CvSearchRequest.builder().query("Tìm người giúp tôi").build());
+
+        assertThat(clarifyResp.getParseSource()).isEqualTo("CLARIFY_NEEDED");
+        assertThat(clarifyResp.isNeedsClarification()).isTrue();
+        assertThat(clarifyResp.getResults()).isEmpty();
+        verify(entityManager, never()).createNativeQuery(anyString());
+
+        // 2. Timeout -> JAVA_FALLBACK_TIMEOUT
+        when(mockClient.parseSearchQuery("Tìm Java Developer ở Hà Nội"))
+                .thenReturn(new PythonMatchingClient.QueryParseOutcome("JAVA_FALLBACK_TIMEOUT", null));
+        when(nativeQuery.getResultList()).thenReturn(List.of());
+
+        CvSearchResponse fallbackResp = cvSearchService.search(
+                CvSearchRequest.builder().query("Tìm Java Developer ở Hà Nội").build());
+
+        assertThat(fallbackResp.getParseSource()).isEqualTo("JAVA_FALLBACK_TIMEOUT");
+        assertThat(fallbackResp.getNoticeMessage()).contains("JAVA_FALLBACK_TIMEOUT");
     }
 }

@@ -20,7 +20,7 @@ import java.util.List;
 @AllArgsConstructor
 public class CvSearchRequest {
 
-    @Size(max = 300, message = "Câu tìm kiếm không được vượt quá 300 ký tự")
+    @Size(max = 1000, message = "Câu tìm kiếm không được vượt quá 1000 ký tự")
     private String query;
 
     private String jobTitle;

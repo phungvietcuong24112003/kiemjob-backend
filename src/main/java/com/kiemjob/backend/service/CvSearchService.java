@@ -40,6 +40,7 @@ public class CvSearchService {
 
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L; // 5 phút
     private static final int MIN_RESULTS_THRESHOLD = 5;
+    public static final int MAX_RANDOM_RESULTS = 10;
 
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
@@ -47,9 +48,10 @@ public class CvSearchService {
     @Autowired(required = false)
     private PythonMatchingClient pythonMatchingClient;
 
-    private final ConcurrentHashMap<String, CacheEntry> cache = new ConcurrentHashMap<>();
+    // Chỉ cache kết quả phân tích câu chat từ AI (tính xác định), KHÔNG cache danh sách 10 CV ngẫu nhiên
+    private final ConcurrentHashMap<String, CachedParseEntry> parseCache = new ConcurrentHashMap<>();
 
-    private record CacheEntry(CvSearchResponse response, long timestamp) {}
+    private record CachedParseEntry(PythonMatchingClient.QueryParseOutcome outcome, long timestamp) {}
 
     record CandidateProfile(
             Long cvId,
@@ -79,28 +81,68 @@ public class CvSearchService {
     public CvSearchResponse search(CvSearchRequest request) {
         long startTime = System.currentTimeMillis();
 
-        int page = request.getPage() != null ? Math.max(0, request.getPage()) : 0;
-        int size = request.getSize() != null ? Math.max(1, Math.min(50, request.getSize())) : 10;
+        int maxResults = request.getSize() != null
+                ? Math.max(1, Math.min(MAX_RANDOM_RESULTS, request.getSize()))
+                : MAX_RANDOM_RESULTS;
         String rawQuery = request.getQuery() != null ? request.getQuery().trim() : "";
 
-        // Tầng 1: Xây dựng SearchFilters từ query + structured filters
-        SearchFilters filters = buildCombinedFilters(rawQuery, request);
-        boolean emptyFilters = isEmptyFilters(filters);
+        // Tầng 1: Phân tích câu chat bằng AI Service (hoặc fallback minh bạch nếu AI lỗi/timeout)
+        String parseSource = "STRUCTURED";
+        String noticeMessage = null;
+        SearchFilters filters;
 
-        // Kiểm tra cache (bỏ qua cache khi không có bộ lọc để trả về 10 CV ngẫu nhiên mỗi lần tải)
-        String cacheKey = computeCacheKey(filters, page, size);
-        if (!emptyFilters) {
-            CacheEntry cached = cache.get(cacheKey);
-            if (cached != null && (System.currentTimeMillis() - cached.timestamp) < CACHE_TTL_MS) {
-                log.info("CV Search cache hit cho key: {}", cacheKey);
-                return cached.response;
+        if (!rawQuery.isBlank() && pythonMatchingClient != null) {
+            PythonMatchingClient.QueryParseOutcome outcome = parseWithCache(rawQuery);
+            if ("AI".equals(outcome.source()) && outcome.data() != null) {
+                PythonMatchingClient.ParsedQueryData ai = outcome.data();
+                if (ai.needsClarification() || "CLARIFY_NEEDED".equalsIgnoreCase(ai.intent())) {
+                    SearchFilters clarifyFilters = toSearchFilters(ai);
+                    return CvSearchResponse.builder()
+                            .parsedFilters(clarifyFilters)
+                            .results(List.of())
+                            .totalFound(0)
+                            .searchTimeMs(System.currentTimeMillis() - startTime)
+                            .parseSource("CLARIFY_NEEDED")
+                            .needsClarification(true)
+                            .clarificationMessage(ai.clarificationMessage() != null
+                                    ? ai.clarificationMessage()
+                                    : "Vui lòng mô tả rõ hơn vị trí, kỹ năng hoặc địa điểm ứng viên cần tìm.")
+                            .build();
+                }
+                parseSource = "AI";
+                filters = mergeStructuredOverrides(toSearchFilters(ai), request);
+                if (ai.workLocation() != null && ai.candidateLocation() == null) {
+                    noticeMessage = "Đã ghi nhận địa điểm làm việc mong muốn (" + ai.workLocation()
+                            + "), tuy nhiên dữ liệu hồ sơ hiện tại chỉ hỗ trợ lọc theo tỉnh/thành nơi ứng viên đang sinh sống.";
+                }
+            } else {
+                parseSource = outcome.source() != null ? outcome.source() : "JAVA_FALLBACK_ERROR";
+                filters = buildCombinedFilters(rawQuery, request);
+                if (isEmptyFilters(filters)) {
+                    return CvSearchResponse.builder()
+                            .parsedFilters(filters)
+                            .results(List.of())
+                            .totalFound(0)
+                            .searchTimeMs(System.currentTimeMillis() - startTime)
+                            .parseSource(parseSource)
+                            .needsClarification(true)
+                            .clarificationMessage("Hệ thống AI tạm thời gián đoạn và yêu cầu hiện tại chưa đủ từ khóa rõ ràng để bộ phân tích dự phòng xử lý. Vui lòng nêu rõ vị trí hoặc kỹ năng cụ thể.")
+                            .noticeMessage("Đang sử dụng bộ phân tích dự phòng (" + parseSource + ").")
+                            .build();
+                }
+                noticeMessage = "AI phân tích câu chat tạm thời gián đoạn (" + parseSource
+                        + "), đang dùng bộ phân tích từ khóa dự phòng (chưa hỗ trợ đầy đủ tổ hợp AND/OR phức tạp).";
             }
+        } else {
+            filters = buildCombinedFilters(rawQuery, request);
         }
 
-        // Tầng 2: Lọc SQL trên PostgreSQL
+        boolean emptyFilters = isEmptyFilters(filters);
+
+        // Tầng 2: Lọc SQL trên PostgreSQL (không giới hạn cứng 1000, không cache kết quả ngẫu nhiên)
         List<CandidateProfile> candidates = emptyFilters
-                ? fetchRandomPublicCandidates(size)
-                : filterCandidates(filters);
+                ? fetchRandomPublicCandidates(maxResults)
+                : filterCandidates(filters, !"AI".equals(parseSource));
         int totalFound = candidates.size();
 
         CvSearchResponse response;
@@ -110,29 +152,109 @@ public class CvSearchService {
                     .results(List.of())
                     .totalFound(0)
                     .searchTimeMs(System.currentTimeMillis() - startTime)
+                    .parseSource(parseSource)
+                    .noticeMessage(noticeMessage)
                     .build();
         } else {
-            // Tầng 3: Re-ranking bằng AI Industry Matcher + WeightedMatchingService
-            List<CvSearchResult> allRanked = rankCandidatesAll(filters, request.getJobTitle(), candidates, !emptyFilters);
-            totalFound = allRanked.size();
-            int fromIndex = Math.min(page * size, allRanked.size());
-            int toIndex = Math.min(fromIndex + size, allRanked.size());
-            List<CvSearchResult> pagedResults = allRanked.subList(fromIndex, toIndex);
+            // Tầng 3: Kiểm tra điều kiện bắt buộc (AND/OR), lọc ngưỡng liên quan & chọn ngẫu nhiên tối đa 10 CV
+            List<CvSearchResult> qualified = rankCandidatesAll(filters, request.getJobTitle(), candidates, !emptyFilters);
+            totalFound = qualified.size();
+
+            List<CvSearchResult> selected;
+            if (!emptyFilters && qualified.size() > maxResults) {
+                List<CvSearchResult> shuffled = new ArrayList<>(qualified);
+                Collections.shuffle(shuffled);
+                selected = new ArrayList<>(shuffled.subList(0, maxResults));
+                selected.sort(Comparator.comparingInt(CvSearchResult::getMatchScore).reversed()
+                        .thenComparing(Comparator.comparing(CvSearchResult::getQualityScore, Comparator.nullsLast(Comparator.reverseOrder()))));
+            } else {
+                selected = qualified.size() > maxResults
+                        ? new ArrayList<>(qualified.subList(0, maxResults))
+                        : qualified;
+            }
+
             response = CvSearchResponse.builder()
                     .parsedFilters(filters)
-                    .results(pagedResults)
+                    .results(selected)
                     .totalFound(totalFound)
                     .searchTimeMs(System.currentTimeMillis() - startTime)
+                    .parseSource(parseSource)
+                    .noticeMessage(noticeMessage)
                     .build();
         }
 
-        if (!emptyFilters) {
-            cache.put(cacheKey, new CacheEntry(response, System.currentTimeMillis()));
-        }
-        log.info("CV Search hoàn thành: totalFound={}, page={}, size={}, time={}ms",
-                totalFound, page, response.getResults().size(), response.getSearchTimeMs());
+        log.info("CV Search hoàn thành: source={}, totalMatched={}, returned={}, time={}ms",
+                parseSource, totalFound, response.getResults().size(), response.getSearchTimeMs());
 
         return response;
+    }
+
+    private PythonMatchingClient.QueryParseOutcome parseWithCache(String rawQuery) {
+        String key = rawQuery.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        CachedParseEntry cached = parseCache.get(key);
+        if (cached != null && (System.currentTimeMillis() - cached.timestamp()) < CACHE_TTL_MS) {
+            return cached.outcome();
+        }
+        PythonMatchingClient.QueryParseOutcome outcome = pythonMatchingClient.parseSearchQuery(rawQuery);
+        if ("AI".equals(outcome.source()) && outcome.data() != null) {
+            parseCache.put(key, new CachedParseEntry(outcome, System.currentTimeMillis()));
+        }
+        return outcome;
+    }
+
+    private SearchFilters toSearchFilters(PythonMatchingClient.ParsedQueryData ai) {
+        List<CvSearchResponse.SkillGroup> groups = new ArrayList<>();
+        Set<String> flatRequired = new LinkedHashSet<>();
+        if (ai.requiredSkillGroups() != null) {
+            for (PythonMatchingClient.ParsedSkillGroup g : ai.requiredSkillGroups()) {
+                if (g.skills() != null && !g.skills().isEmpty()) {
+                    groups.add(CvSearchResponse.SkillGroup.builder()
+                            .operator(g.operator())
+                            .skills(g.skills())
+                            .build());
+                    flatRequired.addAll(g.skills());
+                }
+            }
+        }
+        List<String> titles = new ArrayList<>();
+        if (ai.jobTitle() != null && !ai.jobTitle().isBlank()) {
+            titles.add(ai.jobTitle().trim());
+        } else if (ai.extractedRolePhrases() != null) {
+            titles.addAll(ai.extractedRolePhrases());
+        }
+
+        return SearchFilters.builder()
+                .industry(ai.industry())
+                .titles(titles)
+                .skills(new ArrayList<>(flatRequired))
+                .requiredSkillGroups(groups)
+                .preferredSkills(ai.preferredSkills() != null ? ai.preferredSkills() : List.of())
+                .minYears(ai.minYears())
+                .educationLevel(ai.educationLevel())
+                // Chỉ dùng candidateLocation để lọc địa chỉ ứng viên; tuyệt đối không dùng workLocation
+                .location(ai.candidateLocation())
+                .candidateLocation(ai.candidateLocation())
+                .workLocation(ai.workLocation())
+                .requestedCount(ai.requestedCount())
+                .keywords(List.of())
+                .build();
+    }
+
+    private SearchFilters mergeStructuredOverrides(SearchFilters aiFilters, CvSearchRequest request) {
+        if (request.getJobTitle() != null && !request.getJobTitle().isBlank()) {
+            aiFilters.setTitles(List.of(request.getJobTitle().trim()));
+        }
+        if (request.getMinYears() != null) {
+            aiFilters.setMinYears(request.getMinYears());
+        }
+        if (request.getLocation() != null && !request.getLocation().isBlank()) {
+            aiFilters.setLocation(request.getLocation().trim());
+            aiFilters.setCandidateLocation(request.getLocation().trim());
+        }
+        if (request.getIndustry() != null && !request.getIndustry().isBlank()) {
+            aiFilters.setIndustry(request.getIndustry().trim());
+        }
+        return aiFilters;
     }
 
     // ============================================================
@@ -272,7 +394,11 @@ public class CvSearchService {
     // ============================================================
 
     List<CandidateProfile> filterCandidates(SearchFilters filters) {
-        List<CandidateProfile> results = executeFilter(filters, true, true);
+        return filterCandidates(filters, true);
+    }
+
+    List<CandidateProfile> filterCandidates(SearchFilters filters, boolean filterBySqlSkillsAndTitles) {
+        List<CandidateProfile> results = executeFilter(filters, true, true, filterBySqlSkillsAndTitles);
 
         // Chiến lược nới lỏng nếu quá ít kết quả: bỏ location -> bỏ minYears
         if (results.size() < MIN_RESULTS_THRESHOLD && filters.getLocation() != null) {
@@ -280,11 +406,13 @@ public class CvSearchService {
                     .industry(filters.getIndustry())
                     .titles(filters.getTitles())
                     .skills(filters.getSkills())
+                    .requiredSkillGroups(filters.getRequiredSkillGroups())
+                    .preferredSkills(filters.getPreferredSkills())
                     .minYears(filters.getMinYears())
                     .educationLevel(filters.getEducationLevel())
                     .location(null)
                     .build();
-            results = executeFilter(relaxed1, true, false);
+            results = executeFilter(relaxed1, true, false, filterBySqlSkillsAndTitles);
         }
 
         if (results.size() < MIN_RESULTS_THRESHOLD && filters.getMinYears() != null) {
@@ -292,18 +420,25 @@ public class CvSearchService {
                     .industry(filters.getIndustry())
                     .titles(filters.getTitles())
                     .skills(filters.getSkills())
+                    .requiredSkillGroups(filters.getRequiredSkillGroups())
+                    .preferredSkills(filters.getPreferredSkills())
                     .minYears(null)
                     .educationLevel(filters.getEducationLevel())
                     .location(null)
                     .build();
-            results = executeFilter(relaxed2, false, false);
+            results = executeFilter(relaxed2, false, false, filterBySqlSkillsAndTitles);
         }
 
         return results;
     }
 
     @SuppressWarnings("unchecked")
-    private List<CandidateProfile> executeFilter(SearchFilters filters, boolean useYears, boolean useLocation) {
+    private List<CandidateProfile> executeFilter(
+            SearchFilters filters,
+            boolean useYears,
+            boolean useLocation,
+            boolean filterBySqlSkillsAndTitles
+    ) {
         StringBuilder sql = new StringBuilder();
         sql.append("SELECT ca.cv_id, c.id as candidate_id, c.fullname, c.headline, c.avatarurl, ");
         sql.append("p.name as province_name, ");
@@ -339,8 +474,9 @@ public class CvSearchService {
         // vì nhiều CV đã phân tích có industry = null hoặc cách đặt tên khác.
         // Ngành nghề sẽ được chấm điểm & lọc ngữ nghĩa ở Tầng 3 (AI Industry Matcher + Fallback).
 
-        // 4. Skills (khai thác GIN index trên parsed_data->'searchProfile'->'skills')
-        if (filters.getSkills() != null && !filters.getSkills().isEmpty()) {
+        // 4. Skills (chỉ lọc SQL khi không dùng AI AND/OR groups, tránh bỏ sót kỹ năng trong summary hoặc ngoài từ điển)
+        boolean hasSkillGroups = filters.getRequiredSkillGroups() != null && !filters.getRequiredSkillGroups().isEmpty();
+        if (filterBySqlSkillsAndTitles && !hasSkillGroups && filters.getSkills() != null && !filters.getSkills().isEmpty()) {
             List<String> lowerSkills = filters.getSkills().stream()
                     .map(String::toLowerCase)
                     .filter(s -> !s.isBlank())
@@ -357,8 +493,8 @@ public class CvSearchService {
             }
         }
 
-        // 5. Job Titles
-        if (filters.getTitles() != null && !filters.getTitles().isEmpty()) {
+        // 5. Job Titles (khi dùng AI Chat Search, bỏ lọc SQL cứng để hỗ trợ chức danh tương đương Việt/Anh ở Tầng 3)
+        if (filterBySqlSkillsAndTitles && filters.getTitles() != null && !filters.getTitles().isEmpty()) {
             List<String> titles = filters.getTitles().stream()
                     .filter(t -> t != null && !t.isBlank())
                     .limit(10)
@@ -387,7 +523,7 @@ public class CvSearchService {
             params.put(param, filters.getEducationLevel().trim());
         }
 
-        sql.append("ORDER BY ca.quality_score DESC NULLS LAST LIMIT 1000");
+        sql.append("ORDER BY RANDOM()");
 
         Query query = entityManager.createNativeQuery(sql.toString());
         params.forEach(query::setParameter);
@@ -477,6 +613,16 @@ public class CvSearchService {
             extracted.add(new ExtractedProfile(cp, candSkills, candYears, candEdu, candTitles, candSeniority, candLoc));
         }
 
+        // Hard Gate: Kiểm tra độc lập các nhóm kỹ năng bắt buộc AND/OR (không dùng điểm tổng để bù đắp)
+        if (filters.getRequiredSkillGroups() != null && !filters.getRequiredSkillGroups().isEmpty()) {
+            extracted = extracted.stream()
+                    .filter(ep -> matchesRequiredSkillGroups(ep, filters.getRequiredSkillGroups()))
+                    .toList();
+            if (extracted.isEmpty()) {
+                return List.of();
+            }
+        }
+
         boolean hasIndustryFilter = filters.getIndustry() != null && !filters.getIndustry().isBlank();
         Map<Long, PythonMatchingClient.IndustryMatchScore> aiIndustryScores = null;
         if (hasIndustryFilter && pythonMatchingClient != null) {
@@ -494,6 +640,7 @@ public class CvSearchService {
         }
 
         boolean hasStructuredCriteria = (filters.getSkills() != null && !filters.getSkills().isEmpty())
+                || (filters.getPreferredSkills() != null && !filters.getPreferredSkills().isEmpty())
                 || (filters.getMinYears() != null && filters.getMinYears() > 0)
                 || (targetTitle != null && !targetTitle.isBlank())
                 || (filters.getEducationLevel() != null && !filters.getEducationLevel().isBlank() && !"khac".equalsIgnoreCase(filters.getEducationLevel()))
@@ -534,6 +681,7 @@ public class CvSearchService {
                 if (hasStructuredCriteria) {
                     WeightedMatchingService.MatchResult wm = WeightedMatchingService.calculateMatch(
                             filters.getSkills(),
+                            filters.getPreferredSkills(),
                             filters.getMinYears(),
                             targetTitle,
                             filters.getEducationLevel(),
@@ -557,6 +705,7 @@ public class CvSearchService {
             } else {
                 WeightedMatchingService.MatchResult matchResult = WeightedMatchingService.calculateMatch(
                         filters.getSkills(),
+                        filters.getPreferredSkills(),
                         filters.getMinYears(),
                         targetTitle,
                         filters.getEducationLevel(),
@@ -600,6 +749,55 @@ public class CvSearchService {
         }
 
         return allResults;
+    }
+
+    private boolean matchesRequiredSkillGroups(ExtractedProfile ep, List<CvSearchResponse.SkillGroup> groups) {
+        if (groups == null || groups.isEmpty()) return true;
+
+        Set<String> candSkillsNorm = new HashSet<>();
+        if (ep.skills() != null) {
+            for (String s : ep.skills()) {
+                candSkillsNorm.add(canonicalizeSkillAlias(s));
+            }
+        }
+        StringBuilder textCorpus = new StringBuilder();
+        if (ep.cp().summary() != null) textCorpus.append(ep.cp().summary()).append(" ");
+        if (ep.cp().headline() != null) textCorpus.append(ep.cp().headline()).append(" ");
+        if (ep.titles() != null) textCorpus.append(String.join(" ", ep.titles())).append(" ");
+        String lowerCorpus = textCorpus.toString().toLowerCase(Locale.ROOT);
+
+        for (CvSearchResponse.SkillGroup grp : groups) {
+            if (grp.getSkills() == null || grp.getSkills().isEmpty()) continue;
+            boolean isOr = "OR".equalsIgnoreCase(grp.getOperator());
+            if (isOr) {
+                boolean anyMatch = grp.getSkills().stream().anyMatch(sk -> candidateHasSkill(sk, candSkillsNorm, lowerCorpus));
+                if (!anyMatch) return false;
+            } else {
+                boolean allMatch = grp.getSkills().stream().allMatch(sk -> candidateHasSkill(sk, candSkillsNorm, lowerCorpus));
+                if (!allMatch) return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean candidateHasSkill(String reqSkill, Set<String> candSkillsNorm, String lowerCorpus) {
+        String canon = canonicalizeSkillAlias(reqSkill);
+        if (candSkillsNorm.contains(canon)) {
+            return true;
+        }
+        if (lowerCorpus.isBlank()) {
+            return false;
+        }
+        // Kiểm tra bằng ranh giới từ (tránh nhầm Java với JavaScript)
+        String regex = "(?<![\\p{L}\\p{N}+#.])" + Pattern.quote(canon) + "(?![\\p{L}\\p{N}+#]|\\.[\\p{L}\\p{N}])";
+        return Pattern.compile(regex, Pattern.CASE_INSENSITIVE).matcher(lowerCorpus).find();
+    }
+
+    private static String canonicalizeSkillAlias(String raw) {
+        String norm = SkillDictionary.normalizeSkill(raw);
+        if ("express.js".equals(norm) || "expressjs".equals(norm)) return "express";
+        if ("postgre".equals(norm) || "postgres".equals(norm)) return "postgresql";
+        return norm;
     }
 
     private String computeCacheKey(SearchFilters filters, int page, int size) {

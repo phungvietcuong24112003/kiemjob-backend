@@ -26,7 +26,7 @@ public class WeightedMatchingService {
     ) {}
 
     /**
-     * Tính điểm phù hợp giữa CV ứng viên và các tiêu chí tuyển dụng.
+     * Tính điểm phù hợp giữa CV ứng viên và các tiêu chí tuyển dụng (giữ nguyên tương thích ngược).
      */
     public static MatchResult calculateMatch(
             // Tiêu chí nhà tuyển dụng yêu cầu
@@ -36,6 +36,41 @@ public class WeightedMatchingService {
             String requestedEduLevel,
             String requestedLocation,
             // Dữ liệu ứng viên từ CV
+            List<String> cvSkills,
+            Double cvYears,
+            List<String> cvTitles,
+            String cvHeadline,
+            String cvEduLevel,
+            String cvLocation,
+            BigDecimal cvQualityScore
+    ) {
+        return calculateMatch(
+                requestedSkills,
+                null,
+                requestedMinYears,
+                requestedTitle,
+                requestedEduLevel,
+                requestedLocation,
+                cvSkills,
+                cvYears,
+                cvTitles,
+                cvHeadline,
+                cvEduLevel,
+                cvLocation,
+                cvQualityScore
+        );
+    }
+
+    /**
+     * Overload hỗ trợ thêm preferredSkills (chỉ cộng điểm thưởng ranking, không lọc loại CV).
+     */
+    public static MatchResult calculateMatch(
+            List<String> requestedSkills,
+            List<String> preferredSkills,
+            Double requestedMinYears,
+            String requestedTitle,
+            String requestedEduLevel,
+            String requestedLocation,
             List<String> cvSkills,
             Double cvYears,
             List<String> cvTitles,
@@ -164,6 +199,30 @@ public class WeightedMatchingService {
             double normalized = (weightedSum / totalActiveWeight) * 100.0;
             finalScore = (int) Math.round(normalized);
             finalScore = Math.max(0, Math.min(100, finalScore));
+        }
+
+        // Cộng điểm thưởng cho preferredSkills (tối đa +12 điểm, không trừ điểm nếu thiếu)
+        if (preferredSkills != null && !preferredSkills.isEmpty() && cvSkills != null) {
+            Set<String> candNormSet = new HashSet<>();
+            for (String s : cvSkills) {
+                candNormSet.add(SkillDictionary.normalizeSkill(s));
+            }
+            List<String> matchedPref = new ArrayList<>();
+            for (String pref : SkillDictionary.normalizeSkills(preferredSkills)) {
+                if (candNormSet.contains(pref)) {
+                    matchedPref.add(pref);
+                }
+            }
+            if (!matchedPref.isEmpty()) {
+                int bonus = (int) Math.round(12.0 * matchedPref.size() / preferredSkills.size());
+                finalScore = Math.min(100, finalScore + Math.max(3, bonus));
+                for (String mp : matchedPref) {
+                    if (!matchedSkills.contains(mp)) {
+                        matchedSkills.add(mp);
+                    }
+                }
+                reasonParts.add("Ưu tiên: có " + String.join(", ", matchedPref));
+            }
         }
 
         String reason = String.join("; ", reasonParts) + ".";

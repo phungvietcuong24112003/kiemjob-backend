@@ -18,6 +18,19 @@ public class CvSearchResponse {
     private List<CvSearchResult> results;
     private int totalFound;
     private long searchTimeMs;
+    private String parseSource;
+    private boolean needsClarification;
+    private String clarificationMessage;
+    private String noticeMessage;
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SkillGroup {
+        private String operator; // "AND" | "OR"
+        private List<String> skills;
+    }
 
     @Data
     @Builder
@@ -27,10 +40,15 @@ public class CvSearchResponse {
         private String industry;
         private List<String> titles;
         private List<String> skills;
+        private List<SkillGroup> requiredSkillGroups;
+        private List<String> preferredSkills;
         private Double minYears;
         private Double maxYears;
         private String educationLevel;
         private String location;
+        private String candidateLocation;
+        private String workLocation;
+        private Integer requestedCount;
         private List<String> keywords;
     }
 
