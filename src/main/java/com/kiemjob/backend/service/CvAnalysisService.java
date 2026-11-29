@@ -118,6 +118,15 @@ public class CvAnalysisService {
                 if (aiRes.getPersonalInfo() != null) {
                     searchProfile.set("location", aiRes.getPersonalInfo().path("location"));
                 }
+                List<String> titleList = new ArrayList<>();
+                if (aiRes.getExperience() != null && aiRes.getExperience().path("jobTitles").isArray()) {
+                    aiRes.getExperience().path("jobTitles").forEach(n -> {
+                        if (n.isTextual()) titleList.add(n.asText());
+                    });
+                }
+                String detectedIndustry = com.kiemjob.backend.service.cvparser.ProfileMetadataParser.detectIndustry(
+                        aiRes.getSkills(), titleList, aiRes.getSummary());
+                searchProfile.put("industry", detectedIndustry);
                 parsedData.set("searchProfile", searchProfile);
             }
 

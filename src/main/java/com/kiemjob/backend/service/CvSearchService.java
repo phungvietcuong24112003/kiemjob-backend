@@ -6,11 +6,13 @@ import com.kiemjob.backend.dto.cvsearch.CvSearchRequest;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.CvSearchResult;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.SearchFilters;
+import com.kiemjob.backend.service.ai.PythonMatchingClient;
 import com.kiemjob.backend.service.cvparser.*;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -41,6 +43,9 @@ public class CvSearchService {
 
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
+
+    @Autowired(required = false)
+    private PythonMatchingClient pythonMatchingClient;
 
     private final ConcurrentHashMap<String, CacheEntry> cache = new ConcurrentHashMap<>();
 
@@ -107,8 +112,12 @@ public class CvSearchService {
                     .searchTimeMs(System.currentTimeMillis() - startTime)
                     .build();
         } else {
-            // Tầng 3: Re-ranking bằng WeightedMatchingService (giữ nguyên thứ tự ngẫu nhiên khi không có bộ lọc)
-            List<CvSearchResult> pagedResults = rankCandidates(filters, request.getJobTitle(), candidates, page, size, !emptyFilters);
+            // Tầng 3: Re-ranking bằng AI Industry Matcher + WeightedMatchingService
+            List<CvSearchResult> allRanked = rankCandidatesAll(filters, request.getJobTitle(), candidates, !emptyFilters);
+            totalFound = allRanked.size();
+            int fromIndex = Math.min(page * size, allRanked.size());
+            int toIndex = Math.min(fromIndex + size, allRanked.size());
+            List<CvSearchResult> pagedResults = allRanked.subList(fromIndex, toIndex);
             response = CvSearchResponse.builder()
                     .parsedFilters(filters)
                     .results(pagedResults)
@@ -326,12 +335,9 @@ public class CvSearchService {
             params.put(param, "%" + filters.getLocation().trim() + "%");
         }
 
-        // 3. Industry
-        if (filters.getIndustry() != null && !filters.getIndustry().isBlank()) {
-            String param = "industry" + (paramIdx++);
-            sql.append("AND LOWER(ca.parsed_data->'searchProfile'->>'industry') LIKE LOWER(:").append(param).append(") ");
-            params.put(param, "%" + filters.getIndustry().trim() + "%");
-        }
+        // 3. Industry: Không lọc cứng bằng SQL LIKE trên searchProfile->>'industry'
+        // vì nhiều CV đã phân tích có industry = null hoặc cách đặt tên khác.
+        // Ngành nghề sẽ được chấm điểm & lọc ngữ nghĩa ở Tầng 3 (AI Industry Matcher + Fallback).
 
         // 4. Skills (khai thác GIN index trên parsed_data->'searchProfile'->'skills')
         if (filters.getSkills() != null && !filters.getSkills().isEmpty()) {
@@ -405,23 +411,32 @@ public class CvSearchService {
     }
 
     // ============================================================
-    // TẦNG 3: In-Memory Re-Ranking (WeightedMatchingService)
+    // TẦNG 3: In-Memory Re-Ranking (AI Industry Matcher + WeightedMatchingService)
     // ============================================================
 
-    private List<CvSearchResult> rankCandidates(
+    private static final int INDUSTRY_MATCH_THRESHOLD = 35;
+
+    private record ExtractedProfile(
+            CandidateProfile cp,
+            List<String> skills,
+            Double years,
+            String edu,
+            List<String> titles,
+            String seniority,
+            String location
+    ) {}
+
+    private List<CvSearchResult> rankCandidatesAll(
             SearchFilters filters,
             String explicitJobTitle,
             List<CandidateProfile> candidates,
-            int page,
-            int size,
             boolean sortResults
     ) {
         String targetTitle = explicitJobTitle != null && !explicitJobTitle.isBlank()
                 ? explicitJobTitle
                 : (filters.getTitles() != null && !filters.getTitles().isEmpty() ? filters.getTitles().get(0) : null);
 
-        List<CvSearchResult> allResults = new ArrayList<>();
-
+        List<ExtractedProfile> extracted = new ArrayList<>(candidates.size());
         for (CandidateProfile cp : candidates) {
             List<String> candSkills = new ArrayList<>();
             Double candYears = null;
@@ -459,21 +474,105 @@ public class CvSearchService {
                     }
                 } catch (Exception ignored) {}
             }
+            extracted.add(new ExtractedProfile(cp, candSkills, candYears, candEdu, candTitles, candSeniority, candLoc));
+        }
 
-            WeightedMatchingService.MatchResult matchResult = WeightedMatchingService.calculateMatch(
-                    filters.getSkills(),
-                    filters.getMinYears(),
-                    targetTitle,
-                    filters.getEducationLevel(),
-                    filters.getLocation(),
-                    candSkills,
-                    candYears,
-                    candTitles,
-                    cp.headline(),
-                    candEdu,
-                    candLoc,
-                    cp.qualityScore()
-            );
+        boolean hasIndustryFilter = filters.getIndustry() != null && !filters.getIndustry().isBlank();
+        Map<Long, PythonMatchingClient.IndustryMatchScore> aiIndustryScores = null;
+        if (hasIndustryFilter && pythonMatchingClient != null) {
+            List<PythonMatchingClient.IndustryMatchCandidate> pyCands = extracted.stream()
+                    .map(ep -> new PythonMatchingClient.IndustryMatchCandidate(
+                            ep.cp().cvId(),
+                            ep.cp().summary(),
+                            ep.skills(),
+                            ep.titles(),
+                            ep.years()
+                    ))
+                    .toList();
+            aiIndustryScores = pythonMatchingClient.searchCvsByIndustry(
+                    filters.getIndustry(), pyCands, INDUSTRY_MATCH_THRESHOLD);
+        }
+
+        boolean hasStructuredCriteria = (filters.getSkills() != null && !filters.getSkills().isEmpty())
+                || (filters.getMinYears() != null && filters.getMinYears() > 0)
+                || (targetTitle != null && !targetTitle.isBlank())
+                || (filters.getEducationLevel() != null && !filters.getEducationLevel().isBlank() && !"khac".equalsIgnoreCase(filters.getEducationLevel()))
+                || (filters.getLocation() != null && !filters.getLocation().isBlank());
+
+        List<CvSearchResult> allResults = new ArrayList<>();
+
+        for (ExtractedProfile ep : extracted) {
+            CandidateProfile cp = ep.cp();
+            int finalScore;
+            String finalReason;
+            List<String> finalMatchedSkills;
+
+            if (hasIndustryFilter) {
+                int indScore;
+                String indReason;
+                List<String> indMatchedSkills;
+
+                if (aiIndustryScores != null) {
+                    PythonMatchingClient.IndustryMatchScore aiScore = aiIndustryScores.get(cp.cvId());
+                    if (aiScore == null) {
+                        continue; // Không đạt ngưỡng ngành nghề từ Python AI
+                    }
+                    indScore = aiScore.overallScore();
+                    indReason = aiScore.reason();
+                    indMatchedSkills = aiScore.matchedSkills();
+                } else {
+                    // Fallback Java đa ngành khi Python AI service chưa sẵn sàng
+                    indScore = ProfileMetadataParser.scoreIndustry(
+                            filters.getIndustry(), ep.skills(), ep.titles(), cp.summary(), cp.headline());
+                    if (indScore < INDUSTRY_MATCH_THRESHOLD) {
+                        continue;
+                    }
+                    indReason = "Phù hợp ngành " + filters.getIndustry() + " (" + indScore + "/100)";
+                    indMatchedSkills = ep.skills();
+                }
+
+                if (hasStructuredCriteria) {
+                    WeightedMatchingService.MatchResult wm = WeightedMatchingService.calculateMatch(
+                            filters.getSkills(),
+                            filters.getMinYears(),
+                            targetTitle,
+                            filters.getEducationLevel(),
+                            filters.getLocation(),
+                            ep.skills(),
+                            ep.years(),
+                            ep.titles(),
+                            cp.headline(),
+                            ep.edu(),
+                            ep.location(),
+                            cp.qualityScore()
+                    );
+                    finalScore = (int) Math.round(0.45 * indScore + 0.55 * wm.matchScore());
+                    finalReason = indReason + " | " + wm.reason();
+                    finalMatchedSkills = !wm.matchedSkills().isEmpty() ? wm.matchedSkills() : indMatchedSkills;
+                } else {
+                    finalScore = indScore;
+                    finalReason = indReason;
+                    finalMatchedSkills = indMatchedSkills;
+                }
+            } else {
+                WeightedMatchingService.MatchResult matchResult = WeightedMatchingService.calculateMatch(
+                        filters.getSkills(),
+                        filters.getMinYears(),
+                        targetTitle,
+                        filters.getEducationLevel(),
+                        filters.getLocation(),
+                        ep.skills(),
+                        ep.years(),
+                        ep.titles(),
+                        cp.headline(),
+                        ep.edu(),
+                        ep.location(),
+                        cp.qualityScore()
+                );
+                finalScore = matchResult.matchScore();
+                finalReason = matchResult.reason();
+                finalMatchedSkills = matchResult.matchedSkills();
+            }
 
             allResults.add(CvSearchResult.builder()
                     .cvId(cp.cvId())
@@ -482,13 +581,13 @@ public class CvSearchService {
                     .headline(cp.headline())
                     .avatarUrl(cp.avatarUrl())
                     .province(cp.province())
-                    .yearsExperience(candYears)
-                    .seniority(candSeniority)
+                    .yearsExperience(ep.years())
+                    .seniority(ep.seniority())
                     .qualityScore(cp.qualityScore())
-                    .matchScore(matchResult.matchScore())
-                    .reason(matchResult.reason())
-                    .matchedSkills(matchResult.matchedSkills())
-                    .allSkills(candSkills)
+                    .matchScore(finalScore)
+                    .reason(finalReason)
+                    .matchedSkills(finalMatchedSkills)
+                    .allSkills(ep.skills())
                     .summary(cp.summary())
                     .build());
         }
@@ -500,10 +599,7 @@ public class CvSearchService {
                     .thenComparing(Comparator.comparing(CvSearchResult::getCvId, Comparator.nullsLast(Comparator.reverseOrder()))));
         }
 
-        int fromIndex = Math.min(page * size, allResults.size());
-        int toIndex = Math.min(fromIndex + size, allResults.size());
-
-        return allResults.subList(fromIndex, toIndex);
+        return allResults;
     }
 
     private String computeCacheKey(SearchFilters filters, int page, int size) {

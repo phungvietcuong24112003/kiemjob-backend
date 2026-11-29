@@ -139,4 +139,56 @@ class CvSearchServiceTest {
         assertThat(response.getTotalFound()).isEqualTo(0);
         assertThat(response.getResults()).isEmpty();
     }
+
+    @Test
+    @DisplayName("search: Tìm theo ngành Công nghệ thông tin trả về CV Developer dù searchProfile.industry bị null")
+    void testSearch_ByIndustry_PhungVietCuongMissingIndustryInProfile() {
+        String cuongJson = """
+                {
+                    "searchProfile": {
+                        "skills": ["css", "express", "html", "java", "mysql"],
+                        "yearsExperience": 4.0,
+                        "educationLevel": "dai_hoc",
+                        "jobTitles": ["developer"]
+                    }
+                }
+                """;
+        String cuongSummary = "Phùng Việt Cường là Developer với khoảng 4.0 năm kinh nghiệm thực tế. "
+                + "Có năng lực chuyên môn tập trung vào: css, express, html, java, mysql. Học vấn đạt trình độ Đại học.";
+        Object[] cuongRow = new Object[] {
+                30L, 300L, "Phùng Việt Cường", "Developer", null,
+                "Hà Nội", cuongJson, cuongSummary, new BigDecimal("82.0")
+        };
+
+        String keToanJson = """
+                {
+                    "searchProfile": {
+                        "skills": ["misa", "kế toán tổng hợp"],
+                        "yearsExperience": 3.0,
+                        "educationLevel": "dai_hoc",
+                        "jobTitles": ["kế toán tổng hợp"]
+                    }
+                }
+                """;
+        Object[] keToanRow = new Object[] {
+                31L, 301L, "Nguyễn Thị C", "Kế toán tổng hợp", null,
+                "Hà Nội", keToanJson, "Kế toán tổng hợp 3 năm kinh nghiệm MISA, báo cáo tài chính.", new BigDecimal("80.0")
+        };
+
+        when(nativeQuery.getResultList()).thenReturn(List.of(cuongRow, keToanRow));
+
+        CvSearchRequest request = CvSearchRequest.builder()
+                .industry("Công nghệ thông tin")
+                .page(0)
+                .size(10)
+                .build();
+
+        CvSearchResponse response = cvSearchService.search(request);
+
+        assertThat(response).isNotNull();
+        assertThat(response.getTotalFound()).isEqualTo(1);
+        assertThat(response.getResults()).hasSize(1);
+        assertThat(response.getResults().get(0).getFullName()).isEqualTo("Phùng Việt Cường");
+        assertThat(response.getResults().get(0).getMatchScore()).isGreaterThanOrEqualTo(35);
+    }
 }
