@@ -23,7 +23,10 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
@@ -80,8 +83,16 @@ public class VnPayService {
     @Value("${vnpay.return-url:}")
     private String fallbackReturnUrl;
 
+    public static final ZoneId VNPAY_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
+    private static final int VNPAY_EXPIRE_MINUTES = 15;
     private static final DateTimeFormatter VNPAY_DATE_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+
+    private Clock vnpayClock = Clock.system(VNPAY_ZONE);
+
+    void setVnpayClock(Clock clock) {
+        this.vnpayClock = clock.withZone(VNPAY_ZONE);
+    }
 
     private String requireConfig(String primary, String fallback, String envName) {
         if (primary != null && !primary.isBlank()) {
@@ -144,9 +155,9 @@ public class VnPayService {
         vnpParams.put("vnp_ReturnUrl", getReturnUrl());
         vnpParams.put("vnp_IpAddr", clientIp);
 
-        LocalDateTime now = LocalDateTime.now();
+        ZonedDateTime now = ZonedDateTime.now(vnpayClock);
         vnpParams.put("vnp_CreateDate", now.format(VNPAY_DATE_FMT));
-        vnpParams.put("vnp_ExpireDate", now.plusMinutes(15).format(VNPAY_DATE_FMT));
+        vnpParams.put("vnp_ExpireDate", now.plusMinutes(VNPAY_EXPIRE_MINUTES).format(VNPAY_DATE_FMT));
 
         StringBuilder hashData = new StringBuilder();
         StringBuilder query = new StringBuilder();
