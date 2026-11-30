@@ -5,7 +5,7 @@ import com.kiemjob.backend.dto.cvsearch.CvSearchRequest;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.CvSearchResult;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.SearchFilters;
-import com.kiemjob.backend.service.ai.PythonMatchingClient;
+import com.kiemjob.backend.service.ai.PythonCvSearchClient;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
 import org.junit.jupiter.api.BeforeEach;
@@ -196,17 +196,17 @@ class CvSearchServiceTest {
     @Test
     @DisplayName("AI Chat Search: Lọc AND/OR bắt buộc, cộng điểm preferred, giới hạn tối đa 10 CV ngẫu nhiên")
     void testAiChatSearch_AndOrHardGateAndMax10Random() {
-        PythonMatchingClient mockClient = mock(PythonMatchingClient.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonMatchingClient", mockClient);
+        PythonCvSearchClient mockClient = mock(PythonCvSearchClient.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonCvSearchClient", mockClient);
 
-        PythonMatchingClient.ParsedQueryData aiData = new PythonMatchingClient.ParsedQueryData(
+        PythonCvSearchClient.ParsedQueryData aiData = new PythonCvSearchClient.ParsedQueryData(
                 "SEARCH_CANDIDATES",
                 null,
                 "Backend Developer",
                 List.of("Backend Developer"),
                 List.of(
-                        new PythonMatchingClient.ParsedSkillGroup("AND", List.of("docker")),
-                        new PythonMatchingClient.ParsedSkillGroup("OR", List.of("java", "kotlin"))
+                        new PythonCvSearchClient.ParsedSkillGroup("AND", List.of("docker")),
+                        new PythonCvSearchClient.ParsedSkillGroup("OR", List.of("java", "kotlin"))
                 ),
                 List.of("kubernetes"),
                 null,
@@ -220,7 +220,7 @@ class CvSearchServiceTest {
                 0.92
         );
         when(mockClient.parseSearchQuery(anyString()))
-                .thenReturn(new PythonMatchingClient.QueryParseOutcome("AI", aiData));
+                .thenReturn(new PythonCvSearchClient.QueryParseOutcome("AI", aiData));
 
         // Tạo 15 CV đạt điều kiện (java + docker) và 1 CV thiếu docker (bị loại bởi AND gate)
         List<Object[]> rows = new java.util.ArrayList<>();
@@ -263,17 +263,17 @@ class CvSearchServiceTest {
     @Test
     @DisplayName("AI Chat Search: Câu mơ hồ -> CLARIFY_NEEDED và không query DB; Timeout -> JAVA_FALLBACK_TIMEOUT")
     void testAiChatSearch_ClarifyAndTimeoutFallback() {
-        PythonMatchingClient mockClient = mock(PythonMatchingClient.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonMatchingClient", mockClient);
+        PythonCvSearchClient mockClient = mock(PythonCvSearchClient.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(cvSearchService, "pythonCvSearchClient", mockClient);
 
         // 1. Câu mơ hồ
-        PythonMatchingClient.ParsedQueryData clarifyData = new PythonMatchingClient.ParsedQueryData(
+        PythonCvSearchClient.ParsedQueryData clarifyData = new PythonCvSearchClient.ParsedQueryData(
                 "CLARIFY_NEEDED", null, null, List.of(), List.of(), List.of(),
                 null, null, null, null, null, null,
                 true, "Vui lòng nêu rõ vị trí hoặc kỹ năng.", 0.1
         );
         when(mockClient.parseSearchQuery("Tìm người giúp tôi"))
-                .thenReturn(new PythonMatchingClient.QueryParseOutcome("AI", clarifyData));
+                .thenReturn(new PythonCvSearchClient.QueryParseOutcome("AI", clarifyData));
 
         CvSearchResponse clarifyResp = cvSearchService.search(
                 CvSearchRequest.builder().query("Tìm người giúp tôi").build());
@@ -285,7 +285,7 @@ class CvSearchServiceTest {
 
         // 2. Timeout -> JAVA_FALLBACK_TIMEOUT
         when(mockClient.parseSearchQuery("Tìm Java Developer ở Hà Nội"))
-                .thenReturn(new PythonMatchingClient.QueryParseOutcome("JAVA_FALLBACK_TIMEOUT", null));
+                .thenReturn(new PythonCvSearchClient.QueryParseOutcome("JAVA_FALLBACK_TIMEOUT", null));
         when(nativeQuery.getResultList()).thenReturn(List.of());
 
         CvSearchResponse fallbackResp = cvSearchService.search(

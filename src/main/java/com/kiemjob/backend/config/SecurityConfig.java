@@ -185,12 +185,13 @@ public class SecurityConfig {
                                 "/api/feature-packages"
                         ).permitAll()
 
-                        // GET công khai: Gợi ý việc làm và gợi ý tìm kiếm
+                        // GET công khai: Gợi ý việc làm, gợi ý tìm kiếm và thống kê thị trường
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/recommendations/**",
                                 "/api/search-suggestions",
-                                "/api/search-suggestions/autocomplete"
+                                "/api/search-suggestions/autocomplete",
+                                "/api/public/stats/**"
                         ).permitAll()
 
 

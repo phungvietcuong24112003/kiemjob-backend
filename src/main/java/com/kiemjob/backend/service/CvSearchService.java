@@ -6,7 +6,7 @@ import com.kiemjob.backend.dto.cvsearch.CvSearchRequest;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.CvSearchResult;
 import com.kiemjob.backend.dto.cvsearch.CvSearchResponse.SearchFilters;
-import com.kiemjob.backend.service.ai.PythonMatchingClient;
+import com.kiemjob.backend.service.ai.PythonCvSearchClient;
 import com.kiemjob.backend.service.cvparser.*;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.Query;
@@ -46,12 +46,12 @@ public class CvSearchService {
     private final EntityManager entityManager;
 
     @Autowired(required = false)
-    private PythonMatchingClient pythonMatchingClient;
+    private PythonCvSearchClient pythonCvSearchClient;
 
     // Chỉ cache kết quả phân tích câu chat từ AI (tính xác định), KHÔNG cache danh sách 10 CV ngẫu nhiên
     private final ConcurrentHashMap<String, CachedParseEntry> parseCache = new ConcurrentHashMap<>();
 
-    private record CachedParseEntry(PythonMatchingClient.QueryParseOutcome outcome, long timestamp) {}
+    private record CachedParseEntry(PythonCvSearchClient.QueryParseOutcome outcome, long timestamp) {}
 
     record CandidateProfile(
             Long cvId,
@@ -91,10 +91,10 @@ public class CvSearchService {
         String noticeMessage = null;
         SearchFilters filters;
 
-        if (!rawQuery.isBlank() && pythonMatchingClient != null) {
-            PythonMatchingClient.QueryParseOutcome outcome = parseWithCache(rawQuery);
+        if (!rawQuery.isBlank() && pythonCvSearchClient != null) {
+            PythonCvSearchClient.QueryParseOutcome outcome = parseWithCache(rawQuery);
             if ("AI".equals(outcome.source()) && outcome.data() != null) {
-                PythonMatchingClient.ParsedQueryData ai = outcome.data();
+                PythonCvSearchClient.ParsedQueryData ai = outcome.data();
                 if (ai.needsClarification() || "CLARIFY_NEEDED".equalsIgnoreCase(ai.intent())) {
                     SearchFilters clarifyFilters = toSearchFilters(ai);
                     return CvSearchResponse.builder()
@@ -189,24 +189,24 @@ public class CvSearchService {
         return response;
     }
 
-    private PythonMatchingClient.QueryParseOutcome parseWithCache(String rawQuery) {
+    private PythonCvSearchClient.QueryParseOutcome parseWithCache(String rawQuery) {
         String key = rawQuery.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
         CachedParseEntry cached = parseCache.get(key);
         if (cached != null && (System.currentTimeMillis() - cached.timestamp()) < CACHE_TTL_MS) {
             return cached.outcome();
         }
-        PythonMatchingClient.QueryParseOutcome outcome = pythonMatchingClient.parseSearchQuery(rawQuery);
+        PythonCvSearchClient.QueryParseOutcome outcome = pythonCvSearchClient.parseSearchQuery(rawQuery);
         if ("AI".equals(outcome.source()) && outcome.data() != null) {
             parseCache.put(key, new CachedParseEntry(outcome, System.currentTimeMillis()));
         }
         return outcome;
     }
 
-    private SearchFilters toSearchFilters(PythonMatchingClient.ParsedQueryData ai) {
+    private SearchFilters toSearchFilters(PythonCvSearchClient.ParsedQueryData ai) {
         List<CvSearchResponse.SkillGroup> groups = new ArrayList<>();
         Set<String> flatRequired = new LinkedHashSet<>();
         if (ai.requiredSkillGroups() != null) {
-            for (PythonMatchingClient.ParsedSkillGroup g : ai.requiredSkillGroups()) {
+            for (PythonCvSearchClient.ParsedSkillGroup g : ai.requiredSkillGroups()) {
                 if (g.skills() != null && !g.skills().isEmpty()) {
                     groups.add(CvSearchResponse.SkillGroup.builder()
                             .operator(g.operator())
@@ -624,10 +624,10 @@ public class CvSearchService {
         }
 
         boolean hasIndustryFilter = filters.getIndustry() != null && !filters.getIndustry().isBlank();
-        Map<Long, PythonMatchingClient.IndustryMatchScore> aiIndustryScores = null;
-        if (hasIndustryFilter && pythonMatchingClient != null) {
-            List<PythonMatchingClient.IndustryMatchCandidate> pyCands = extracted.stream()
-                    .map(ep -> new PythonMatchingClient.IndustryMatchCandidate(
+        Map<Long, PythonCvSearchClient.IndustryMatchScore> aiIndustryScores = null;
+        if (hasIndustryFilter && pythonCvSearchClient != null) {
+            List<PythonCvSearchClient.IndustryMatchCandidate> pyCands = extracted.stream()
+                    .map(ep -> new PythonCvSearchClient.IndustryMatchCandidate(
                             ep.cp().cvId(),
                             ep.cp().summary(),
                             ep.skills(),
@@ -635,7 +635,7 @@ public class CvSearchService {
                             ep.years()
                     ))
                     .toList();
-            aiIndustryScores = pythonMatchingClient.searchCvsByIndustry(
+            aiIndustryScores = pythonCvSearchClient.searchCvsByIndustry(
                     filters.getIndustry(), pyCands, INDUSTRY_MATCH_THRESHOLD);
         }
 
@@ -660,7 +660,7 @@ public class CvSearchService {
                 List<String> indMatchedSkills;
 
                 if (aiIndustryScores != null) {
-                    PythonMatchingClient.IndustryMatchScore aiScore = aiIndustryScores.get(cp.cvId());
+                    PythonCvSearchClient.IndustryMatchScore aiScore = aiIndustryScores.get(cp.cvId());
                     if (aiScore == null) {
                         continue; // Không đạt ngưỡng ngành nghề từ Python AI
                     }

@@ -58,6 +58,16 @@ public class Company {
     @Column(name = "deleted_by")
     private Long deletedBy;
 
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private LocalDateTime createdAt;
+
+    @PrePersist
+    protected void onCreate() {
+        if (createdAt == null) {
+            createdAt = LocalDateTime.now();
+        }
+    }
+
     public Company() {
     }
 
@@ -210,5 +220,13 @@ public class Company {
         if (subscriptionType != null) {
             this.membershipTier = subscriptionType;
         }
+    }
+
+    public LocalDateTime getCreatedAt() {
+        return createdAt;
+    }
+
+    public void setCreatedAt(LocalDateTime createdAt) {
+        this.createdAt = createdAt;
     }
 }

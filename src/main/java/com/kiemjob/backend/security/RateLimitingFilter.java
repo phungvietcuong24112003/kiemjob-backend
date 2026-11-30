@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class RateLimitingFilter extends OncePerRequestFilter {
 
     private static final int MAX_REQUESTS_PER_MINUTE = 15;
+    private static final int MAX_PUBLIC_STATS_REQUESTS_PER_MINUTE = 60;
     private static final Set<String> RATE_LIMITED_PATHS = Set.of(
             "/api/auth/login",
             "/api/auth/google",
@@ -100,68 +101,77 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             }
         }
 
-        // 2. Giới hạn các endpoint auth nhạy cảm theo Client IP
-        if (!"OPTIONS".equalsIgnoreCase(request.getMethod()) && isRateLimitedPath(path)) {
-            String clientIp = extractClientIp(request);
-            boolean rateLimitExceeded = false;
+        // 2. Giới hạn các endpoint auth nhạy cảm hoặc public stats theo Client IP
+        if (!"OPTIONS".equalsIgnoreCase(request.getMethod())) {
+            boolean isAuthLimited = isRateLimitedPath(path);
+            boolean isPublicStatsLimited = isPublicStatsPath(path);
+            if (isAuthLimited || isPublicStatsLimited) {
+                String clientIp = extractClientIp(request);
+                String prefix = isAuthLimited ? "rl:auth:ip:" : "rl:pubstats:ip:";
+                int limit = isAuthLimited ? MAX_REQUESTS_PER_MINUTE : MAX_PUBLIC_STATS_REQUESTS_PER_MINUTE;
 
-            // 2.1. Thử dùng Redis nếu có kết nối
-            if (stringRedisTemplate != null) {
-                String redisKey = "rl:auth:ip:" + clientIp;
-                try {
-                    Long count = stringRedisTemplate.opsForValue().increment(redisKey);
-                    if (count != null && count == 1) {
-                        stringRedisTemplate.expire(redisKey, 60, java.util.concurrent.TimeUnit.SECONDS);
-                    }
-                    if (count != null && count > MAX_REQUESTS_PER_MINUTE) {
-                        rateLimitExceeded = true;
-                        log.warn("Rate limit exceeded [Redis] for IP: {} on path: {} (Count: {})", clientIp, path, count);
-                    }
-                } catch (Exception ex) {
-                    log.warn("[RateLimitingFilter] Lỗi Redis ({}), fallback về in-memory", ex.getMessage());
+                if (isIpRateLimitExceeded(prefix, clientIp, limit, path)) {
+                    response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+                    response.setContentType(MediaType.APPLICATION_JSON_VALUE + ";charset=UTF-8");
+                    response.setHeader("Retry-After", "60");
+
+                    Map<String, Object> body = new LinkedHashMap<>();
+                    body.put("timestamp", Instant.now().toString());
+                    body.put("status", HttpStatus.TOO_MANY_REQUESTS.value());
+                    body.put("error", "Too Many Requests");
+                    body.put("message", "Quá nhiều yêu cầu. Vui lòng thử lại sau 1 phút.");
+
+                    objectMapper.writeValue(response.getOutputStream(), body);
+                    return;
                 }
-            }
-
-            // 2.2. Fallback in-memory nếu Redis không được cấu hình hoặc lỗi
-            if (stringRedisTemplate == null && !rateLimitExceeded) {
-                long currentMinute = Instant.now().getEpochSecond() / 60;
-
-                RequestCounter counter = requestCounts.compute(clientIp, (key, existing) -> {
-                    if (existing == null || existing.windowStartSecond() != currentMinute) {
-                        return new RequestCounter(currentMinute, new AtomicInteger(1));
-                    }
-                    existing.count().incrementAndGet();
-                    return existing;
-                });
-
-                if (counter.count().get() > MAX_REQUESTS_PER_MINUTE) {
-                    rateLimitExceeded = true;
-                    log.warn("Rate limit exceeded [Memory Fallback] for IP: {} on path: {}", clientIp, path);
-                }
-
-                // Dọn dẹp cache định kỳ nếu quá lớn
-                if (requestCounts.size() > 5000) {
-                    requestCounts.entrySet().removeIf(e -> e.getValue().windowStartSecond() < currentMinute);
-                }
-            }
-
-            if (rateLimitExceeded) {
-                response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
-                response.setContentType(MediaType.APPLICATION_JSON_VALUE + ";charset=UTF-8");
-                response.setHeader("Retry-After", "60");
-
-                Map<String, Object> body = new LinkedHashMap<>();
-                body.put("timestamp", Instant.now().toString());
-                body.put("status", HttpStatus.TOO_MANY_REQUESTS.value());
-                body.put("error", "Too Many Requests");
-                body.put("message", "Quá nhiều yêu cầu. Vui lòng thử lại sau 1 phút.");
-
-                objectMapper.writeValue(response.getOutputStream(), body);
-                return;
             }
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    private boolean isIpRateLimitExceeded(String redisPrefix, String clientIp, int limit, String path) {
+        if (stringRedisTemplate != null) {
+            String redisKey = redisPrefix + clientIp;
+            try {
+                Long count = stringRedisTemplate.opsForValue().increment(redisKey);
+                if (count != null && count == 1) {
+                    stringRedisTemplate.expire(redisKey, 60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                if (count != null && count > limit) {
+                    log.warn("Rate limit exceeded [Redis] for IP: {} on path: {} (Count: {})", clientIp, path, count);
+                    return true;
+                }
+                return false;
+            } catch (Exception ex) {
+                log.warn("[RateLimitingFilter] Lỗi Redis ({}), fallback về in-memory", ex.getMessage());
+            }
+        }
+
+        long currentMinute = Instant.now().getEpochSecond() / 60;
+        String mapKey = redisPrefix + clientIp;
+
+        RequestCounter counter = requestCounts.compute(mapKey, (key, existing) -> {
+            if (existing == null || existing.windowStartSecond() != currentMinute) {
+                return new RequestCounter(currentMinute, new AtomicInteger(1));
+            }
+            existing.count().incrementAndGet();
+            return existing;
+        });
+
+        if (requestCounts.size() > 5000) {
+            requestCounts.entrySet().removeIf(e -> e.getValue().windowStartSecond() < currentMinute);
+        }
+
+        if (counter.count().get() > limit) {
+            log.warn("Rate limit exceeded [Memory Fallback] for IP: {} on path: {}", clientIp, path);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isPublicStatsPath(String uri) {
+        return uri != null && uri.startsWith("/api/public/stats/");
     }
 
     private boolean isAiPath(String uri) {

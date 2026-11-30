@@ -120,6 +120,10 @@ public class RedisConfig implements CachingConfigurer {
         cacheConfigs.put("ai_recommendations", defaultConfig.entryTtl(Duration.ofMinutes(30)));
         cacheConfigs.put("ai_scores", defaultConfig.entryTtl(Duration.ofHours(24)));
 
+        // 5. Thống kê Admin Dashboard & Public Market Stats (TTL 3 - 5 phút)
+        cacheConfigs.put("admin_stats", defaultConfig.entryTtl(Duration.ofMinutes(3)));
+        cacheConfigs.put("public_stats", defaultConfig.entryTtl(Duration.ofMinutes(5)));
+
         return RedisCacheManager.builder(connectionFactory)
                 .cacheDefaults(defaultConfig)
                 .withInitialCacheConfigurations(cacheConfigs)
