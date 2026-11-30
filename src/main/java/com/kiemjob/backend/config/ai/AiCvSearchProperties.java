@@ -14,7 +14,7 @@ public class AiCvSearchProperties {
     /**
      * URL của Python Service ai-service-cv-search trên Render hoặc localhost.
      */
-    private String baseUrl = "https://kiemjob-ai-cv-search.onrender.com";
+    private String baseUrl = "https://kiemjob-ai-service-cv-search.onrender.com";
 
     /**
      * Timeout kết nối và đọc phản hồi (ms). Dự phòng 45s cho Render Free tier cold start.
