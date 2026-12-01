@@ -35,7 +35,7 @@ import java.util.*;
 @RequiredArgsConstructor
 public class CvAnalysisService {
 
-    public static final String PROMPT_VERSION = RuleBasedCvAnalysisService.PROMPT_VERSION;
+    public static final String PROMPT_VERSION = RuleBasedCvAnalysisService.PARSER_VERSION;
     public static final String PYTHON_PROMPT_VERSION = "v1-python-rule-based";
 
     private final CvAnalysisRepository analysisRepository;
@@ -374,7 +374,7 @@ public class CvAnalysisService {
                 .gaps(Collections.emptyList())
                 .summary(matchResult.reason())
                 .model("rule-based-weighted")
-                .promptVersion(RuleBasedCvAnalysisService.PROMPT_VERSION)
+                .promptVersion(RuleBasedCvAnalysisService.PARSER_VERSION)
                 .scoredAt(LocalDateTime.now())
                 .cached(false)
                 .build();

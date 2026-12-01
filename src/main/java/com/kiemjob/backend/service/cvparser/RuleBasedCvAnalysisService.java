@@ -7,9 +7,11 @@ import com.kiemjob.backend.ai.util.PdfTextExtractor;
 import com.kiemjob.backend.dto.cv.CvAnalysisResponse;
 import com.kiemjob.backend.entity.*;
 import com.kiemjob.backend.repository.*;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -24,9 +26,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Service phân tích CV Rule-based độc lập trong Java Spring Boot.
@@ -39,17 +49,18 @@ import java.util.Optional;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class RuleBasedCvAnalysisService {
 
-    public static final String PROMPT_VERSION = "v2-rule-based";
+    public static final String PARSER_VERSION = "v3-rule-based";
     private static final long MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+    private static final DateTimeFormatter MONTH_YEAR_FORMATTER = DateTimeFormatter.ofPattern("MM/yyyy");
+    private final ConcurrentHashMap<Long, ReentrantLock> cvAnalysisLocks = new ConcurrentHashMap<>();
 
     private final CvRepository cvRepository;
     private final CvPdfFileRepository cvPdfFileRepository;
     private final CvAnalysisRepository cvAnalysisRepository;
     private final PdfTextExtractor pdfTextExtractor;
-    private final S3Client s3Client;
+    private final ObjectProvider<S3Client> s3ClientProvider;
     private final ObjectMapper objectMapper;
     private final PlatformTransactionManager transactionManager;
 
@@ -66,6 +77,45 @@ public class RuleBasedCvAnalysisService {
 
     @Value("${app.upload.dir:uploads}")
     private String uploadDir;
+
+    @Autowired
+    public RuleBasedCvAnalysisService(
+            CvRepository cvRepository,
+            CvPdfFileRepository cvPdfFileRepository,
+            CvAnalysisRepository cvAnalysisRepository,
+            PdfTextExtractor pdfTextExtractor,
+            ObjectProvider<S3Client> s3ClientProvider,
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager,
+            CvCareerObjectiveRepository cvCareerObjectiveRepository,
+            CvSkillGroupRepository cvSkillGroupRepository,
+            CvWorkExperienceRepository cvWorkExperienceRepository,
+            CvEducationRepository cvEducationRepository,
+            CvProjectRepository cvProjectRepository,
+            CvCertificateRepository cvCertificateRepository,
+            CvAwardRepository cvAwardRepository,
+            CvHobbyRepository cvHobbyRepository,
+            CvMoreRepository cvMoreRepository,
+            CandidateLinkRepository candidateLinkRepository
+    ) {
+        this.cvRepository = cvRepository;
+        this.cvPdfFileRepository = cvPdfFileRepository;
+        this.cvAnalysisRepository = cvAnalysisRepository;
+        this.pdfTextExtractor = pdfTextExtractor;
+        this.s3ClientProvider = s3ClientProvider;
+        this.objectMapper = objectMapper;
+        this.transactionManager = transactionManager;
+        this.cvCareerObjectiveRepository = cvCareerObjectiveRepository;
+        this.cvSkillGroupRepository = cvSkillGroupRepository;
+        this.cvWorkExperienceRepository = cvWorkExperienceRepository;
+        this.cvEducationRepository = cvEducationRepository;
+        this.cvProjectRepository = cvProjectRepository;
+        this.cvCertificateRepository = cvCertificateRepository;
+        this.cvAwardRepository = cvAwardRepository;
+        this.cvHobbyRepository = cvHobbyRepository;
+        this.cvMoreRepository = cvMoreRepository;
+        this.candidateLinkRepository = candidateLinkRepository;
+    }
 
     /**
      * Phân tích CV đồng bộ và kích hoạt trạng thái tìm việc (is_public = true).
@@ -95,20 +145,21 @@ public class RuleBasedCvAnalysisService {
         // 2. Trích xuất nội dung văn bản (NGOÀI TRANSACTION)
         String cvText = extractCvText(cvId, cv);
         if (cvText == null || cvText.trim().length() < 50) {
-            throw new CvParsingException(
-                    CvParsingException.ErrorCode.NO_TEXT,
-                    "Nội dung CV quá ngắn hoặc không trích xuất được văn bản (tối thiểu 50 ký tự). Vui lòng kiểm tra lại file PDF hoặc thông tin đã nhập."
-            );
+            throw new CvParsingException(CvParsingException.ErrorCode.NO_TEXT);
         }
 
-        String contentHash = sha256Hex(cvText);
+        String candidateName = (cv.getCandidate() != null && cv.getCandidate().getFullname() != null)
+                ? cv.getCandidate().getFullname()
+                : "Ứng viên";
 
-        // 3. Kiểm tra xem đã có bản phân tích v2-rule-based với cùng nội dung chưa
+        String contentHash = sha256Hex(PARSER_VERSION + "|" + candidateName + "|" + cvText);
+
+        // 3. Kiểm tra xem đã có bản phân tích cùng phiên bản và đầu vào chưa
         Optional<CvAnalysis> existingOpt = cvAnalysisRepository.findByCv_Id(cvId);
         if (existingOpt.isPresent()) {
             CvAnalysis existing = existingOpt.get();
             if ("completed".equalsIgnoreCase(existing.getAnalysisStatus())
-                    && PROMPT_VERSION.equals(existing.getPromptVersion())
+                    && PARSER_VERSION.equals(existing.getPromptVersion())
                     && contentHash.equals(existing.getContentHash())) {
                 log.info("CV ID {} đã được phân tích rule-based với cùng nội dung. Bỏ qua parse lại.", cvId);
                 if (makePublic) {
@@ -118,20 +169,74 @@ public class RuleBasedCvAnalysisService {
             }
         }
 
-        // 4. Thực thi Core Parser Engine (Java + Regex)
-        String candidateName = (cv.getCandidate() != null && cv.getCandidate().getFullname() != null)
-                ? cv.getCandidate().getFullname()
-                : "Ứng viên";
+        // 4. Thực thi Core Parser Engine (Java + Regex, ưu tiên dữ liệu có cấu trúc nếu là CV tạo trên web)
 
-        ParsedCvResult parsed = parseCvText(cvText, candidateName);
+        boolean hasPdf = cvPdfFileRepository.findByCvIdAndIsCurrentTrue(cvId).isPresent();
+        ParsedCvResult parsed;
+        if (hasPdf) {
+            parsed = parseCvText(cvText, candidateName);
+        } else {
+            ExperienceParser.ExperienceResult structuredExp = calculateExperienceFromDb(cvId, Clock.systemDefaultZone());
+            String structuredEdu = detectEducationFromDb(cvId);
+            parsed = parseCvText(cvText, candidateName, structuredExp, structuredEdu);
+        }
+
         String summary = parsed.summary();
         RuleBasedScoringEngine.ScoringResult scoringResult = parsed.scoringResult();
         ObjectNode parsedData = parsed.parsedData();
         List<String> skills = parsed.skills();
 
-        // 6. Lưu vào cơ sở dữ liệu (TRANSACTION NGẮN)
+        // 5. Lưu vào cơ sở dữ liệu (TRANSACTION NGẮN + LOCK THEO cvId CHỐNG RACE CONDITION)
+        CvAnalysis savedAnalysis = saveCvAnalysisWithLock(
+                cvId, candidateId, makePublic, contentHash,
+                parsedData, summary, scoringResult
+        );
+
+        log.info("Phân tích rule-based thành công cho CV ID {}: QualityScore={}, Skills={}",
+                cvId, scoringResult.qualityScore(), skills.size());
+
+        return CvAnalysisResponse.fromEntity(savedAnalysis);
+    }
+
+    private CvAnalysis saveCvAnalysisWithLock(
+            Long cvId,
+            Long candidateId,
+            boolean makePublic,
+            String contentHash,
+            ObjectNode parsedData,
+            String summary,
+            RuleBasedScoringEngine.ScoringResult scoringResult
+    ) {
+        ReentrantLock lock = cvAnalysisLocks.computeIfAbsent(cvId, k -> new ReentrantLock());
+        lock.lock();
+        try {
+            try {
+                return executeSaveCvAnalysisTransaction(
+                        cvId, candidateId, makePublic, contentHash, parsedData, summary, scoringResult
+                );
+            } catch (DataIntegrityViolationException ex) {
+                // Nếu DB có unique constraint và xảy ra đụng độ từ instance khác, đọc lại bản ghi hiện có và cập nhật 1 lần
+                log.warn("Phát hiện xung đột lưu CvAnalysis cho CV ID {}, thử đọc lại và cập nhật: {}", cvId, ex.getMessage());
+                return executeSaveCvAnalysisTransaction(
+                        cvId, candidateId, makePublic, contentHash, parsedData, summary, scoringResult
+                );
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private CvAnalysis executeSaveCvAnalysisTransaction(
+            Long cvId,
+            Long candidateId,
+            boolean makePublic,
+            String contentHash,
+            ObjectNode parsedData,
+            String summary,
+            RuleBasedScoringEngine.ScoringResult scoringResult
+    ) {
         TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
-        CvAnalysis savedAnalysis = txTemplate.execute(txStatus -> {
+        return txTemplate.execute(txStatus -> {
             Cv targetCv = cvRepository.findWithCandidateById(cvId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy CV"));
 
@@ -152,7 +257,7 @@ public class RuleBasedCvAnalysisService {
             analysis.setQualityScore(scoringResult.qualityScore());
             analysis.setSuggestions(scoringResult.suggestions());
             analysis.setAnalysisStatus("completed");
-            analysis.setPromptVersion(PROMPT_VERSION);
+            analysis.setPromptVersion(PARSER_VERSION);
             analysis.setContentHash(contentHash);
             analysis.setAttemptCount(0);
             analysis.setLastError(null);
@@ -161,11 +266,6 @@ public class RuleBasedCvAnalysisService {
 
             return cvAnalysisRepository.save(analysis);
         });
-
-        log.info("Phân tích rule-based thành công cho CV ID {}: QualityScore={}, Skills={}",
-                cvId, scoringResult.qualityScore(), skills.size());
-
-        return CvAnalysisResponse.fromEntity(savedAnalysis);
     }
 
     private void setPublicInShortTransaction(Long candidateId, Long cvId) {
@@ -196,34 +296,13 @@ public class RuleBasedCvAnalysisService {
 
             byte[] pdfBytes = readPdfBytes(pdf);
             try {
-                return pdfTextExtractor.extractText(pdfBytes);
-            } catch (ResponseStatusException rse) {
-                String reason = rse.getReason() != null ? rse.getReason().toLowerCase() : "";
-                if (reason.contains("khóa") || reason.contains("permission") || reason.contains("trích xuất")) {
-                    throw new CvParsingException(
-                            CvParsingException.ErrorCode.ENCRYPTED,
-                            "File PDF bị khóa mật khẩu hoặc có cơ chế bảo vệ quyền trích xuất văn bản.",
-                            rse
-                    );
-                } else if (reason.contains("trống")) {
-                    throw new CvParsingException(
-                            CvParsingException.ErrorCode.NO_TEXT,
-                            "File PDF không chứa văn bản có thể trích xuất.",
-                            rse
-                    );
-                } else {
-                    throw new CvParsingException(
-                            CvParsingException.ErrorCode.PARSE_ERROR,
-                            "Không thể đọc file PDF: " + (rse.getReason() != null ? rse.getReason() : rse.getMessage()),
-                            rse
-                    );
-                }
+                // Không che PII để chấm điểm thông tin liên hệ trong bộ nhớ (không log, không lưu text thô)
+                return pdfTextExtractor.extractText(pdfBytes, false);
+            } catch (CvParsingException e) {
+                throw e;
             } catch (Exception ex) {
-                throw new CvParsingException(
-                        CvParsingException.ErrorCode.PARSE_ERROR,
-                        "Lỗi khi xử lý file PDF: " + ex.getMessage(),
-                        ex
-                );
+                log.error("Lỗi khi trích xuất văn bản PDF cho CV ID {}: {}", cvId, ex.getMessage());
+                throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR);
             }
         }
 
@@ -240,30 +319,42 @@ public class RuleBasedCvAnalysisService {
     }
 
     private byte[] readPdfBytes(CvPdfFile pdf) {
-        Path localPath = Paths.get(uploadDir, pdf.getObjectKey());
+        String objectKey = pdf.getObjectKey();
+        if (objectKey == null || objectKey.isBlank()) {
+            throw new CvParsingException(CvParsingException.ErrorCode.NO_PDF);
+        }
+
+        Path uploadRoot = Paths.get(uploadDir).toAbsolutePath().normalize();
+        Path localPath = uploadRoot.resolve(objectKey).normalize();
+        if (!localPath.startsWith(uploadRoot)) {
+            log.warn("Phát hiện đường dẫn PDF không hợp lệ ngoài thư mục upload: {}", objectKey);
+            throw new CvParsingException(CvParsingException.ErrorCode.NO_PDF);
+        }
+
         if (Files.exists(localPath)) {
             try {
                 return Files.readAllBytes(localPath);
             } catch (IOException e) {
-                log.error("Lỗi khi đọc file PDF cục bộ: {}", localPath.toAbsolutePath(), e);
-                throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR, "Không thể đọc file PDF từ máy chủ", e);
+                log.error("Lỗi khi đọc file PDF cục bộ: {}", localPath, e);
+                throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR);
             }
         }
 
-        if (s3Client != null && !"local".equalsIgnoreCase(pdf.getBucketName()) && pdf.getBucketName() != null) {
+        S3Client s3 = s3ClientProvider != null ? s3ClientProvider.getIfAvailable() : null;
+        if (s3 != null && !"local".equalsIgnoreCase(pdf.getBucketName()) && pdf.getBucketName() != null) {
             try {
                 GetObjectRequest getObjectRequest = GetObjectRequest.builder()
                         .bucket(pdf.getBucketName())
-                        .key(pdf.getObjectKey())
+                        .key(objectKey)
                         .build();
-                return s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+                return s3.getObjectAsBytes(getObjectRequest).asByteArray();
             } catch (Exception ex) {
-                log.error("Lỗi khi tải file PDF từ AWS S3: bucket={}, key={}", pdf.getBucketName(), pdf.getObjectKey(), ex);
-                throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR, "Không thể tải file PDF từ bộ lưu trữ đám mây: " + ex.getMessage(), ex);
+                log.error("Lỗi khi tải file PDF từ AWS S3: bucket={}, key={}", pdf.getBucketName(), objectKey, ex);
+                throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR);
             }
         }
 
-        throw new CvParsingException(CvParsingException.ErrorCode.NO_PDF, "Không tìm thấy tệp PDF của CV trên hệ thống");
+        throw new CvParsingException(CvParsingException.ErrorCode.NO_PDF);
     }
 
     public String buildCvTextFromDatabase(Long cvId, Cv cv) {
@@ -283,7 +374,14 @@ public class RuleBasedCvAnalysisService {
         if (!skills.isEmpty()) {
             sb.append("=== KỸ NĂNG ===\n");
             for (CvSkillGroup sg : skills) {
-                sb.append("- ").append(sg.getTitle()).append(": ").append(sg.getContent()).append("\n");
+                String title = safe(sg.getTitle());
+                String content = safe(sg.getContent());
+                if (title.isEmpty() && content.isEmpty()) continue;
+                sb.append("- ");
+                if (!title.isEmpty()) sb.append(title);
+                if (!title.isEmpty() && !content.isEmpty()) sb.append(": ");
+                if (!content.isEmpty()) sb.append(content);
+                sb.append("\n");
             }
             sb.append("\n");
         }
@@ -292,10 +390,20 @@ public class RuleBasedCvAnalysisService {
         if (!experiences.isEmpty()) {
             sb.append("=== KINH NGHIỆM LÀM VIỆC ===\n");
             for (CvWorkExperience exp : experiences) {
-                sb.append("- Công ty: ").append(exp.getCompanyName())
-                  .append(" | Vị trí: ").append(exp.getPosition())
-                  .append(" (").append(exp.getStartDate()).append(" đến ")
-                  .append(Boolean.TRUE.equals(exp.getIsCurrent()) ? "Hiện tại" : exp.getEndDate()).append(")\n");
+                String company = safe(exp.getCompanyName());
+                String position = safe(exp.getPosition());
+                String startStr = formatMonthYear(exp.getStartDate());
+                String endStr = Boolean.TRUE.equals(exp.getIsCurrent()) ? "Hiện tại" : formatMonthYear(exp.getEndDate());
+
+                sb.append("- Công ty: ").append(company.isEmpty() ? "Chưa cập nhật" : company);
+                if (!position.isEmpty()) {
+                    sb.append(" | Vị trí: ").append(position);
+                }
+                if (!startStr.isEmpty() || !endStr.isEmpty()) {
+                    sb.append(" (").append(startStr.isEmpty() ? "?" : startStr)
+                      .append(" - ").append(endStr.isEmpty() ? "?" : endStr).append(")");
+                }
+                sb.append("\n");
                 if (exp.getDescription() != null && !exp.getDescription().isBlank()) {
                     sb.append("  Mô tả: ").append(exp.getDescription().trim()).append("\n");
                 }
@@ -307,10 +415,17 @@ public class RuleBasedCvAnalysisService {
         if (!educations.isEmpty()) {
             sb.append("=== HỌC VẤN ===\n");
             for (CvEducation edu : educations) {
-                sb.append("- Trường: ").append(edu.getSchoolName())
-                  .append(" (").append(edu.getStartDate()).append(" đến ").append(edu.getEndDate()).append(")\n");
+                String school = safe(edu.getSchoolName());
+                String startStr = formatMonthYear(edu.getStartDate());
+                String endStr = formatMonthYear(edu.getEndDate());
+                sb.append("- Trường: ").append(school.isEmpty() ? "Chưa cập nhật" : school);
+                if (!startStr.isEmpty() || !endStr.isEmpty()) {
+                    sb.append(" (").append(startStr.isEmpty() ? "?" : startStr)
+                      .append(" - ").append(endStr.isEmpty() ? "?" : endStr).append(")");
+                }
+                sb.append("\n");
                 if (edu.getRank() != null && !edu.getRank().isBlank()) {
-                    sb.append("  Xếp loại: ").append(edu.getRank()).append("\n");
+                    sb.append("  Xếp loại: ").append(edu.getRank().trim()).append("\n");
                 }
                 if (edu.getAchivements() != null && !edu.getAchivements().isBlank()) {
                     sb.append("  Thành tựu: ").append(edu.getAchivements().trim()).append("\n");
@@ -323,10 +438,15 @@ public class RuleBasedCvAnalysisService {
         if (!projects.isEmpty()) {
             sb.append("=== DỰ ÁN TIÊU BIỂU ===\n");
             for (CvProject proj : projects) {
-                sb.append("- Dự án: ").append(proj.getProjectName())
-                  .append(" | Vai trò: ").append(proj.getRole()).append("\n");
+                String projName = safe(proj.getProjectName());
+                String role = safe(proj.getRole());
+                sb.append("- Dự án: ").append(projName.isEmpty() ? "Chưa cập nhật" : projName);
+                if (!role.isEmpty()) {
+                    sb.append(" | Vai trò: ").append(role);
+                }
+                sb.append("\n");
                 if (proj.getTechnologies() != null && !proj.getTechnologies().isBlank()) {
-                    sb.append("  Công nghệ: ").append(proj.getTechnologies()).append("\n");
+                    sb.append("  Công nghệ: ").append(proj.getTechnologies().trim()).append("\n");
                 }
                 if (proj.getDescription() != null && !proj.getDescription().isBlank()) {
                     sb.append("  Mô tả: ").append(proj.getDescription().trim()).append("\n");
@@ -339,8 +459,14 @@ public class RuleBasedCvAnalysisService {
         if (!certificates.isEmpty()) {
             sb.append("=== CHỨNG CHỈ ===\n");
             for (CvCertificate cert : certificates) {
-                sb.append("- ").append(cert.getCertificateName())
-                  .append(" (").append(cert.getCertificateDate()).append(")\n");
+                String certName = safe(cert.getCertificateName());
+                if (certName.isEmpty()) continue;
+                sb.append("- ").append(certName);
+                String certDate = formatMonthYear(cert.getCertificateDate());
+                if (!certDate.isEmpty()) {
+                    sb.append(" (").append(certDate).append(")");
+                }
+                sb.append("\n");
             }
             sb.append("\n");
         }
@@ -418,16 +544,29 @@ public class RuleBasedCvAnalysisService {
     ) {}
 
     public ParsedCvResult parseCvText(String cvText, String candidateName) {
+        return parseCvText(cvText, candidateName, null, null);
+    }
+
+    public ParsedCvResult parseCvText(
+            String cvText,
+            String candidateName,
+            ExperienceParser.ExperienceResult overrideExp,
+            String overrideEducation
+    ) {
         String safeName = (candidateName != null && !candidateName.isBlank()) ? candidateName : "Ứng viên";
 
         List<String> skills = SkillDictionary.extractSkills(cvText);
-        ExperienceParser.ExperienceResult expResult = ExperienceParser.parseExperience(cvText);
+        ExperienceParser.ExperienceResult expResult = (overrideExp != null)
+                ? overrideExp
+                : ExperienceParser.parseExperience(cvText);
         Double yearsExperience = expResult.yearsExperience();
-        String educationLevel = EducationParser.parseEducation(cvText);
+        String educationLevel = (overrideEducation != null && !overrideEducation.isBlank())
+                ? overrideEducation
+                : EducationParser.parseEducation(cvText);
         List<String> jobTitles = JobTitleParser.extractJobTitles(cvText);
-        String seniority = JobTitleParser.parseSeniority(cvText, yearsExperience);
+        String seniority = JobTitleParser.parseSeniorityFromExperience(cvText, expResult);
         String location = ProfileMetadataParser.extractLocation(cvText);
-        String industry = ProfileMetadataParser.detectIndustry(skills, jobTitles);
+        String industry = ProfileMetadataParser.detectIndustry(skills, jobTitles, cvText);
 
         String summary = SummaryGenerator.generateSummary(
                 safeName,
@@ -527,19 +666,87 @@ public class RuleBasedCvAnalysisService {
         return root;
     }
 
+    private ExperienceParser.ExperienceResult calculateExperienceFromDb(Long cvId, Clock clock) {
+        List<CvWorkExperience> experiences = cvWorkExperienceRepository.findByCv_IdOrderByStartDateDesc(cvId);
+        if (experiences == null || experiences.isEmpty()) {
+            return new ExperienceParser.ExperienceResult(0.0, false, "", false);
+        }
+
+        LocalDate today = LocalDate.now(clock != null ? clock : Clock.systemDefaultZone());
+        int currentTotalMonths = today.getYear() * 12 + today.getMonthValue();
+        List<int[]> intervals = new ArrayList<>();
+
+        for (CvWorkExperience exp : experiences) {
+            if (exp.getStartDate() == null) continue;
+            int startTotal = exp.getStartDate().getYear() * 12 + exp.getStartDate().getMonthValue();
+            int endTotal;
+            if (Boolean.TRUE.equals(exp.getIsCurrent())) {
+                endTotal = currentTotalMonths;
+            } else if (exp.getEndDate() != null) {
+                endTotal = exp.getEndDate().getYear() * 12 + exp.getEndDate().getMonthValue();
+            } else {
+                continue;
+            }
+            if (startTotal <= endTotal && exp.getStartDate().getYear() >= 1980 && endTotal <= currentTotalMonths + 12) {
+                intervals.add(new int[]{startTotal, endTotal});
+            }
+        }
+
+        if (intervals.isEmpty()) {
+            return new ExperienceParser.ExperienceResult(0.0, true, "", false);
+        }
+
+        intervals.sort(Comparator.comparingInt(a -> a[0]));
+        List<int[]> merged = new ArrayList<>();
+        int[] current = new int[]{intervals.get(0)[0], intervals.get(0)[1]};
+        for (int i = 1; i < intervals.size(); i++) {
+            int[] next = intervals.get(i);
+            if (next[0] <= current[1] + 1) {
+                current[1] = Math.max(current[1], next[1]);
+            } else {
+                merged.add(current);
+                current = new int[]{next[0], next[1]};
+            }
+        }
+        merged.add(current);
+
+        int totalMonths = 0;
+        for (int[] inv : merged) {
+            totalMonths += Math.max(1, inv[1] - inv[0] + 1);
+        }
+        double years = Math.min(40.0, Math.round((totalMonths / 12.0) * 10.0) / 10.0);
+        return new ExperienceParser.ExperienceResult(years, true, "", true);
+    }
+
+    private String detectEducationFromDb(Long cvId) {
+        List<CvEducation> educations = cvEducationRepository.findByCv_IdOrderByStartDateDesc(cvId);
+        if (educations == null || educations.isEmpty()) {
+            return "khac";
+        }
+        StringBuilder eduText = new StringBuilder("=== HỌC VẤN ===\n");
+        for (CvEducation edu : educations) {
+            eduText.append(safe(edu.getSchoolName())).append(" ")
+                   .append(safe(edu.getRank())).append(" ")
+                   .append(safe(edu.getAchivements())).append("\n");
+        }
+        return EducationParser.parseEducation(eduText.toString());
+    }
+
+    private static String safe(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
+    }
+
+    private static String formatMonthYear(LocalDate date) {
+        return date == null ? "" : date.format(MONTH_YEAR_FORMATTER);
+    }
+
     public static String sha256Hex(String input) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
-            }
-            return hexString.toString();
+            return HexFormat.of().formatHex(hash);
         } catch (Exception e) {
-            throw new RuntimeException("Lỗi tính toán SHA-256", e);
+            throw new IllegalStateException("Lỗi tính toán SHA-256", e);
         }
     }
 }

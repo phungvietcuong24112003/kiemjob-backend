@@ -72,4 +72,24 @@ class ExperienceParserTest {
 
         assertThat(result.yearsExperience()).isEqualTo(0.0);
     }
+
+    @Test
+    @DisplayName("P0-5: Loại trừ mục Học vấn, tính tháng inclusive (01/2020 - 12/2020 = 1.0 năm), hỗ trợ === KINH NGHIỆM LÀM VIỆC ===")
+    void testEducationExclusionAndInclusiveMonths() {
+        String eduOnly = "Học vấn\nĐH Bách Khoa 2018 - 2022\nKỹ năng\nJava";
+        assertThat(ExperienceParser.parseExperience(eduOnly).yearsExperience()).isEqualTo(0.0);
+
+        String fullYear = "Kinh nghiệm làm việc:\nCông ty A (01/2020 - 12/2020)";
+        assertThat(ExperienceParser.parseExperience(fullYear).yearsExperience()).isEqualTo(1.0);
+
+        java.time.Clock fixedClock = java.time.Clock.fixed(
+                java.time.Instant.parse("2025-03-15T00:00:00Z"),
+                java.time.ZoneOffset.UTC
+        );
+        String dbStyle = "=== KINH NGHIỆM LÀM VIỆC ===\n- Công ty A (03/2021 - nay)";
+        ExperienceParser.ExperienceResult res = ExperienceParser.parseExperience(dbStyle, fixedClock);
+        assertThat(res.found()).isTrue();
+        // Từ 03/2021 đến 03/2025 inclusive = 49 tháng -> 4.1 năm
+        assertThat(res.yearsExperience()).isEqualTo(4.1);
+    }
 }

@@ -1,6 +1,7 @@
 package com.kiemjob.backend.service.cvparser;
 
 import java.math.BigDecimal;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -23,10 +24,12 @@ public class RuleBasedScoringEngine {
             int formatScore
     ) {}
 
-    // Regex phát hiện số liệu định lượng hoặc dự án thực tế
+    // Regex phát hiện số liệu định lượng thực sự (%, tiền tệ/đơn vị k/m/triệu/tỷ, cụm tăng/giảm %)
     private static final Pattern QUANTITATIVE_METRICS_PATTERN = Pattern.compile(
-            "(?i)(?:[0-9]+(?:[\\.,][0-9]+)?%|[0-9]+(?:\\s*k|\\s*m|\\s*triệu|\\s*tỷ|\\s*usd|\\$)|dự\\s*án|project|hệ\\s*thống|scale|người\\s*dùng|users|doanh\\s*thu|revenue)"
+            "(?i)(?:[0-9]+(?:[\\.,][0-9]+)?\\s*%|(?<![\\p{L}\\p{N}])[0-9]+(?:[\\.,][0-9]+)?\\s*(?:k|m|triệu|tỷ|usd|\\$)(?![\\p{L}\\p{N}])|(?:tăng|giảm|cải\\s*thiện|đạt|tiết\\s*kiệm)\\s+(?:hơn\\s+)?[0-9]+(?:[\\.,][0-9]+)?\\s*%)"
     );
+
+    private static final Pattern DIACRITICS_PATTERN = Pattern.compile("\\p{M}+");
 
     // Regex kiểm tra email và số điện thoại
     private static final Pattern EMAIL_PATTERN = Pattern.compile("(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}");
@@ -47,7 +50,7 @@ public class RuleBasedScoringEngine {
 
         // 1. Thông tin liên hệ (Tối đa 15 điểm)
         int contactScore = 0;
-        if (candidateFullName != null && !candidateFullName.isBlank()) {
+        if (isNamePresentInText(candidateFullName, fullText)) {
             contactScore += 5;
         }
         if (EMAIL_PATTERN.matcher(fullText).find()) {
@@ -64,9 +67,9 @@ public class RuleBasedScoringEngine {
         // 2. Kỹ năng chuyên môn (Tối đa 25 điểm)
         int skillScore = 0;
         int skillCount = (skills != null) ? skills.size() : 0;
-        if (skillCount >= 6) {
+        if (skillCount >= 8) {
             skillScore = 25;
-        } else if (skillCount >= 3) {
+        } else if (skillCount >= 4) {
             skillScore = 20;
         } else if (skillCount >= 1) {
             skillScore = 12;
@@ -142,5 +145,26 @@ public class RuleBasedScoringEngine {
                 eduScore,
                 formatScore
         );
+    }
+
+    private static boolean isNamePresentInText(String candidateFullName, String fullText) {
+        if (candidateFullName == null || candidateFullName.isBlank() || fullText == null || fullText.isBlank()) {
+            return false;
+        }
+        String normName = stripAccents(candidateFullName).replaceAll("\\s+", " ").trim();
+        if (normName.isEmpty()) {
+            return false;
+        }
+        String normText = stripAccents(fullText).replaceAll("\\s+", " ");
+        return normText.contains(normName);
+    }
+
+    private static String stripAccents(String input) {
+        String nfc = Normalizer.normalize(input, Normalizer.Form.NFC);
+        String nfd = Normalizer.normalize(nfc, Normalizer.Form.NFD);
+        return DIACRITICS_PATTERN.matcher(nfd).replaceAll("")
+                .replace('đ', 'd')
+                .replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT);
     }
 }

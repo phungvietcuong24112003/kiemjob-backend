@@ -12,12 +12,43 @@ import java.util.regex.Pattern;
  */
 public class SkillDictionary {
 
-    private static final Map<String, String> SYNONYM_MAP = new HashMap<>();
+    private static final Map<String, String> SYNONYM_MAP = new LinkedHashMap<>();
     private static final Set<String> CANONICAL_SKILLS = new LinkedHashSet<>();
-    private static final Map<String, Pattern> SKILL_PATTERNS = new HashMap<>();
+    private static final Map<String, Pattern> SKILL_PATTERNS = new LinkedHashMap<>();
 
-    // Danh sách các kỹ năng đặc biệt ngắn cần ngữ cảnh kỹ thuật
+    // Danh sách các kỹ năng đặc biệt ngắn cần ngữ cảnh kỹ thuật hoặc danh sách kỹ năng
     private static final Set<String> SPECIAL_SHORT_SKILLS = Set.of("c", "r", "go");
+
+    // Alias yếu (dễ trùng từ thông thường): chỉ nhận khi ở mục Kỹ năng, trong danh sách phân cách, hoặc viết hoa toàn bộ
+    private static final Set<String> WEAK_ALIASES = Set.of(
+            "fast", "bravo", "swift", "rust", "dart", "excel", "react", "oracle", "azure",
+            "sap", "ml", "dl", "ts", "js", "kt", "go", "c", "r"
+    );
+
+    // Các alias viết hoa ngắn được chấp nhận khi viết IN HOA (VD: SAP, FAST, JS)
+    private static final Set<String> UPPERCASE_ALLOWED_ALIASES = Set.of(
+            "sap", "fast", "js", "ts", "ml", "dl", "kt"
+    );
+
+    // Kỹ năng mềm và ngoại ngữ: không tính vào kỹ năng chuyên môn (skillCount)
+    private static final Set<String> SOFT_AND_LANGUAGE_SKILLS = Set.of(
+            "tiếng anh", "tiếng nhật", "tiếng trung", "tiếng hàn",
+            "làm việc nhóm", "giao tiếp", "quản lý thời gian", "giải quyết vấn đề", "tư duy phản biện",
+            "thuyết trình"
+    );
+
+    private static final Pattern EMAIL_STRIP_PATTERN = Pattern.compile(
+            "(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}"
+    );
+    private static final Pattern URL_STRIP_PATTERN = Pattern.compile(
+            "(?i)(?:https?://|www\\.)\\S+"
+    );
+    private static final Pattern SKILLS_SECTION_HEADER = Pattern.compile(
+            "(?imu)^[ \\t]*(?:===+[ \\t]*)?(?:\\d+[\\.\\)]\\s*)?(?:kỹ\\s*năng(?:\\s*chuyên\\s*môn)?|ky\\s*nang|skills?|technical\\s*skills?|core\\s*competencies|công\\s*nghệ|technologies|programming\\s*languages?)(?:\\s*\\([^)\\n]*\\))?[ \\t]*(?:===+)?[ \\t]*:?[ \\t]*"
+    );
+    private static final Pattern NEXT_SECTION_HEADER = Pattern.compile(
+            "(?imu)^[ \\t]*(?:===+[ \\t]*)?(?:\\d+[\\.\\)]\\s*)?(?:kinh\\s*nghiệm(?:\\s*làm\\s*việc)?|experience|học\\s*vấn|education|dự\\s*án|projects|chứng\\s*chỉ|certifications|hoạt\\s*động|activities|giải\\s*thưởng|awards|sở\\s*thích|hobbies|mục\\s*tiêu|thông\\s*tin)(?:\\s*\\([^)\\n]*\\))?[ \\t]*(?:===+)?[ \\t]*:?[ \\t]*$"
+    );
 
     static {
         // =========================================================================
@@ -353,7 +384,12 @@ public class SkillDictionary {
 
     private static String cleanText(String text) {
         if (text == null) return "";
-        return Normalizer.normalize(text.trim().toLowerCase(), Normalizer.Form.NFC);
+        return Normalizer.normalize(text.trim().toLowerCase(Locale.ROOT), Normalizer.Form.NFC);
+    }
+
+    private static String normalizeKeepCase(String text) {
+        if (text == null) return "";
+        return Normalizer.normalize(text, Normalizer.Form.NFC);
     }
 
     private static void compilePatterns() {
@@ -365,39 +401,36 @@ public class SkillDictionary {
             // Với các kỹ năng chứa ký tự đặc biệt như C++, C#, .NET, UI/UX, CI/CD
             String regex;
             if (alias.equals("c++")) {
-                regex = "(?i)(?:\\bc\\+\\+|\\bcpp\\b)";
+                regex = "(?i)(?:(?<![\\p{L}\\p{N}])c\\+\\+(?![\\p{L}\\p{N}])|\\bc\\+\\+|\\bcpp\\b)";
             } else if (alias.equals("c#")) {
                 regex = "(?i)(?:\\bc#|\\bcsharp\\b|\\bc-sharp\\b)";
             } else if (alias.equals(".net")) {
-                regex = "(?i)(?:\\.net(?:\\s*core)?\\b|\\bdotnet\\b)";
+                // Loại trừ tên miền/email (vd: abc.net, a@abc.net)
+                regex = "(?i)(?<![\\p{L}\\p{N}@_-])\\.net(?:\\s*core)?\\b|\\bdotnet\\b";
             } else if (alias.equals("ui/ux")) {
                 regex = "(?i)(?:\\bui\\s*\\/\\s*ux\\b|\\bui\\s*-\\s*ux\\b|\\bui\\s+ux\\b)";
             } else if (alias.equals("ci/cd")) {
                 regex = "(?i)(?:\\bci\\s*\\/\\s*cd\\b|\\bci\\s*-\\s*cd\\b|\\bcicd\\b)";
             } else {
-                // Ranh giới từ thông thường
                 String escaped = Pattern.quote(alias);
                 regex = "(?i)(?<![\\p{L}\\p{N}])" + escaped + "(?![\\p{L}\\p{N}])";
             }
             SKILL_PATTERNS.put(alias, Pattern.compile(regex, Pattern.UNICODE_CHARACTER_CLASS));
         }
 
-        // Kỹ năng đặc biệt C: Phải có ngữ cảnh công nghệ/lập trình
+        // Kỹ năng đặc biệt C: ngữ cảnh kỹ thuật hoặc nằm trong danh sách kỹ năng (VD: "Java, C, Python")
         SKILL_PATTERNS.put("c", Pattern.compile(
-                "(?i)(?:lập\\s*trình|ngôn\\s*ngữ|ngon\\s*ngu|language|programming|developer|chuyên\\s*môn|công\\s*nghệ)\\s+C\\b|\\bC\\s*\\/\\s*C\\+\\+|\\bC\\s*(?:standard|11|17|20)\\b",
-                Pattern.UNICODE_CHARACTER_CLASS
+                "(?iu)(?<![\\p{L}\\p{N}])c(?![\\p{L}\\p{N}+#])"
         ));
 
-        // Kỹ năng đặc biệt R: Phải có ngữ cảnh công nghệ/lập trình
+        // Kỹ năng đặc biệt R
         SKILL_PATTERNS.put("r", Pattern.compile(
-                "(?i)(?:lập\\s*trình|ngôn\\s*ngữ|programming|language|thống\\s*kê|data|dữ\\s*liệu)\\s+R\\b|\\bR\\s+(?:language|programming|studio)\\b",
-                Pattern.UNICODE_CHARACTER_CLASS
+                "(?iu)(?<![\\p{L}\\p{N}])r(?![\\p{L}\\p{N}])"
         ));
 
-        // Kỹ năng đặc biệt Go: Phải có ngữ cảnh hoặc từ golang
+        // Kỹ năng đặc biệt Go
         SKILL_PATTERNS.put("go", Pattern.compile(
-                "(?i)(?:lập\\s*trình|ngôn\\s*ngữ|programming|language|developer)\\s+Go\\b|\\bGo\\s+language\\b|\\bgolang\\b",
-                Pattern.UNICODE_CHARACTER_CLASS
+                "(?iu)(?<![\\p{L}\\p{N}])go(?![\\p{L}\\p{N}])"
         ));
     }
 
@@ -431,31 +464,171 @@ public class SkillDictionary {
     }
 
     /**
-     * Quét và trích xuất toàn bộ kỹ năng có trong văn bản CV.
-     * Trả về danh sách kỹ năng chuẩn hóa (canonical), không trùng lặp.
+     * Quét và trích xuất kỹ năng chuyên môn có trong văn bản CV.
+     * Trả về danh sách kỹ năng chuẩn hóa (canonical), không trùng lặp, giữ ổn định theo thứ tự xuất hiện.
      */
     public static List<String> extractSkills(String text) {
         if (text == null || text.isBlank()) {
             return Collections.emptyList();
         }
 
-        String normalizedText = cleanText(text);
-        Set<String> matchedCanonicalSkills = new LinkedHashSet<>();
+        // Loại bỏ email và URL trước khi quét để tránh khớp tên miền (.net)
+        String sanitized = normalizeKeepCase(text);
+        sanitized = EMAIL_STRIP_PATTERN.matcher(sanitized).replaceAll(" ");
+        sanitized = URL_STRIP_PATTERN.matcher(sanitized).replaceAll(" ");
+        String lowerText = sanitized.toLowerCase(Locale.ROOT);
+
+        int[] skillSectionBounds = findSkillsSectionBounds(sanitized);
+        Map<String, Integer> matchedWithFirstPos = new LinkedHashMap<>();
 
         for (Map.Entry<String, Pattern> entry : SKILL_PATTERNS.entrySet()) {
             String alias = entry.getKey();
-            Pattern pattern = entry.getValue();
+            String canonical = SYNONYM_MAP.get(alias);
+            if (canonical == null || SOFT_AND_LANGUAGE_SKILLS.contains(canonical)) {
+                continue;
+            }
 
-            Matcher matcher = pattern.matcher(normalizedText);
-            if (matcher.find()) {
-                String canonical = SYNONYM_MAP.get(alias);
-                if (canonical != null) {
-                    matchedCanonicalSkills.add(canonical);
+            Pattern pattern = entry.getValue();
+            Matcher matcher = pattern.matcher(lowerText);
+            boolean isWeak = WEAK_ALIASES.contains(alias);
+
+            while (matcher.find()) {
+                int start = matcher.start();
+                int end = matcher.end();
+
+                if (isWeak && !isValidWeakAliasMatch(alias, sanitized, lowerText, start, end, skillSectionBounds)) {
+                    continue;
                 }
+
+                matchedWithFirstPos.merge(canonical, start, Math::min);
+                break;
             }
         }
 
-        return new ArrayList<>(matchedCanonicalSkills);
+        // Loại mục cha khi đã có mục con (ví dụ: có "kế toán tổng hợp" thì bỏ "kế toán")
+        removeParentIfChildPresent(matchedWithFirstPos);
+
+        return matchedWithFirstPos.entrySet().stream()
+                .sorted(Map.Entry.comparingByValue())
+                .map(Map.Entry::getKey)
+                .toList();
+    }
+
+    private static int[] findSkillsSectionBounds(String text) {
+        Matcher startMatcher = SKILLS_SECTION_HEADER.matcher(text);
+        if (!startMatcher.find()) {
+            return null;
+        }
+        int start = startMatcher.start();
+        String sub = text.substring(startMatcher.end());
+        Matcher endMatcher = NEXT_SECTION_HEADER.matcher(sub);
+        int end = endMatcher.find()
+                ? startMatcher.end() + endMatcher.start()
+                : Math.min(text.length(), startMatcher.end() + 1500);
+        return new int[]{start, end};
+    }
+
+    private static boolean isValidWeakAliasMatch(
+            String alias,
+            String originalText,
+            String lowerText,
+            int start,
+            int end,
+            int[] skillSectionBounds
+    ) {
+        // Loại bỏ trường hợp đứng ngay sau số (vd: "500 ml")
+        if ("ml".equals(alias)) {
+            int i = start - 1;
+            while (i >= 0 && originalText.charAt(i) == ' ') i--;
+            if (i >= 0 && Character.isDigit(originalText.charAt(i))) {
+                return false;
+            }
+        }
+
+        // Với các kỹ năng siêu ngắn (c, r, go): cần ngữ cảnh kỹ thuật hoặc nằm trong danh sách kỹ năng (có dấu phân cách / nhãn)
+        if (SPECIAL_SHORT_SKILLS.contains(alias)) {
+            if (hasSpecialTechContext(alias, lowerText, start, end)) {
+                return true;
+            }
+            return isListToken(originalText, start, end, true);
+        }
+
+        // (a) Nằm trong mục Kỹ năng / Skills
+        if (skillSectionBounds != null && start >= skillSectionBounds[0] && end <= skillSectionBounds[1]) {
+            return true;
+        }
+
+        // (b) Là token độc lập trong danh sách phân cách bằng , ; | • / - hoặc dòng bullet
+        if (isListToken(originalText, start, end, false)) {
+            return true;
+        }
+
+        // (c) Khớp đúng kiểu chữ IN HOA (VD: SAP, FAST, JS, TS, ML, DL, KT)
+        if (UPPERCASE_ALLOWED_ALIASES.contains(alias)) {
+            String matchedRaw = originalText.substring(start, end);
+            return matchedRaw.equals(matchedRaw.toUpperCase(Locale.ROOT))
+                    && matchedRaw.chars().anyMatch(Character::isLetter);
+        }
+
+        return false;
+    }
+
+    private static boolean hasSpecialTechContext(String alias, String lowerText, int start, int end) {
+        int winStart = Math.max(0, start - 35);
+        int winEnd = Math.min(lowerText.length(), end + 30);
+        String before = lowerText.substring(winStart, start);
+        String after = lowerText.substring(end, winEnd);
+
+        if ("c".equals(alias)) {
+            return before.matches("(?is).*(?:lập\\s*trình|ngôn\\s*ngữ|ngon\\s*ngu|language|programming|developer|chuyên\\s*môn|công\\s*nghệ)\\s*$")
+                    || after.matches("(?is)^\\s*(?:/\\s*c\\+\\+|standard|11|17|20)\\b.*");
+        }
+        if ("r".equals(alias)) {
+            return before.matches("(?is).*(?:lập\\s*trình|ngôn\\s*ngữ|programming|language|thống\\s*kê|data|dữ\\s*liệu)\\s*$")
+                    || after.matches("(?is)^\\s+(?:language|programming|studio)\\b.*");
+        }
+        if ("go".equals(alias)) {
+            return before.matches("(?is).*(?:lập\\s*trình|ngôn\\s*ngữ|programming|language|developer)\\s*$")
+                    || after.matches("(?is)^\\s+language\\b.*");
+        }
+        return false;
+    }
+
+    private static boolean isListToken(String text, int start, int end, boolean requireMultiItemOrColon) {
+        int lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+        int lineEnd = text.indexOf('\n', end);
+        if (lineEnd < 0) lineEnd = text.length();
+
+        String line = text.substring(lineStart, lineEnd);
+        int relStart = start - lineStart;
+        int relEnd = end - lineStart;
+
+        int i = relStart - 1;
+        while (i >= 0 && (line.charAt(i) == ' ' || line.charAt(i) == '\t')) i--;
+        boolean validLeft = (i < 0) || ",;:|•/-*".indexOf(line.charAt(i)) >= 0;
+
+        int j = relEnd;
+        while (j < line.length() && (line.charAt(j) == ' ' || line.charAt(j) == '\t')) j++;
+        boolean validRight = (j >= line.length()) || ",;|•/.)".indexOf(line.charAt(j)) >= 0;
+
+        if (!validLeft || !validRight) {
+            return false;
+        }
+        if (!requireMultiItemOrColon) {
+            return true;
+        }
+        // Với C/R/Go không có từ khóa ngữ cảnh, yêu cầu dòng phải dạng danh sách (có ',', ';', '|', '/', hoặc ':')
+        return line.contains(",") || line.contains(";") || line.contains("|") || line.contains("/") || line.contains(":");
+    }
+
+    private static void removeParentIfChildPresent(Map<String, Integer> matched) {
+        if (matched.containsKey("kế toán")) {
+            boolean hasChild = matched.keySet().stream()
+                    .anyMatch(k -> !k.equals("kế toán") && k.startsWith("kế toán "));
+            if (hasChild) {
+                matched.remove("kế toán");
+            }
+        }
     }
 
     /**

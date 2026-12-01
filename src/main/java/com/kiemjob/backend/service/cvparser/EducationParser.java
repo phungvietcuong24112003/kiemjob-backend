@@ -1,5 +1,6 @@
 package com.kiemjob.backend.service.cvparser;
 
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -12,24 +13,28 @@ import java.util.regex.Pattern;
 public class EducationParser {
 
     private static final Pattern EDUCATION_SECTION_HEADER = Pattern.compile(
-            "(?imu)^[ \\t]*(?:\\d+[\\.\\)]\\s*)?(?:học\\s*vấn|hoc\\s*van|education|trình\\s*độ\\s*học\\s*vấn|bằng\\s*cấp|quá\\s*trình\\s*đào\\s*tạo|academic\\s*background).*$"
+            "(?imu)^[ \\t]*(?:===+[ \\t]*)?(?:\\d+[\\.\\)]\\s*)?(?:học\\s*vấn|hoc\\s*van|education|trình\\s*độ\\s*học\\s*vấn|bằng\\s*cấp|quá\\s*trình\\s*đào\\s*tạo|academic\\s*background)(?:\\s*\\([^)\\n]*\\))?[ \\t]*(?:===+)?[ \\t]*:?[ \\t]*"
     );
 
     private static final Pattern NEXT_SECTION_HEADER = Pattern.compile(
-            "(?imu)^[ \\t]*(?:\\d+[\\.\\)]\\s*)?(?:kinh\\s*nghiệm|experience|kỹ\\s*năng|skills|dự\\s*án|projects|chứng\\s*chỉ|certifications|hoạt\\s*động|activities|giải\\s*thưởng|awards|thông\\s*tin|mục\\s*tiêu).*$"
+            "(?imu)^[ \\t]*(?:===+[ \\t]*)?(?:\\d+[\\.\\)]\\s*)?(?:kinh\\s*nghiệm(?:\\s*làm\\s*việc)?|experience|kỹ\\s*năng|skills|dự\\s*án|projects|chứng\\s*chỉ|certifications|hoạt\\s*động|activities|giải\\s*thưởng|awards|sở\\s*thích|hobbies|thông\\s*tin|mục\\s*tiêu|người\\s*tham\\s*chiếu|references)(?:\\s*\\([^)\\n]*\\))?[ \\t]*(?:===+)?[ \\t]*:?[ \\t]*$"
     );
 
-    // Regex phân cấp bằng cấp với ranh giới từ Unicode chặt chẽ
+    // Regex phân cấp bằng cấp với ranh giới từ Unicode chặt chẽ (viết tắt phân biệt hoa/thường)
     private static final Pattern TIEN_SI_PATTERN = Pattern.compile(
-            "(?iu)(?<![\\p{L}\\p{N}])(?:tiến\\s*sĩ|tien\\s*si|ph\\.?d|doctorate|doctor\\s*of\\s*philosophy)(?![\\p{L}\\p{N}])"
+            "(?iu)(?<![\\p{L}\\p{N}])(?:tiến\\s*sĩ|tien\\s*si|(?-i:Ph\\.?D)|doctorate|doctor\\s*of\\s*philosophy)(?![\\p{L}\\p{N}])"
     );
 
     private static final Pattern THAC_SI_PATTERN = Pattern.compile(
-            "(?iu)(?<![\\p{L}\\p{N}])(?:thạc\\s*sĩ|thac\\s*si|master(?:'s)?(?:\\s*degree)?|mba|m\\.?s\\.?c?)(?![\\p{L}\\p{N}])"
+            "(?iu)(?<![\\p{L}\\p{N}])(?:thạc\\s*sĩ|thac\\s*si|cao\\s*học|cao\\s*hoc|master(?:'s|\\s+of|\\s+degree|\\s+in)|(?-i:MBA|M\\.?Sc))(?![\\p{L}\\p{N}])"
     );
 
     private static final Pattern DAI_HOC_PATTERN = Pattern.compile(
-            "(?iu)(?<![\\p{L}\\p{N}])(?:đại\\s*học|dai\\s*hoc|cử\\s*nhân|cu\\s*nhan|bachelor(?:'s)?(?:\\s*degree)?|b\\.?s\\.?c?|b\\.?a\\.?|tốt\\s*nghiệp\\s*kỹ\\s*sư|bằng\\s*kỹ\\s*sư)(?![\\p{L}\\p{N}])"
+            "(?iu)(?<![\\p{L}\\p{N}])(?:đại\\s*học|dai\\s*hoc|học\\s*viện|hoc\\s*vien|cử\\s*nhân|cu\\s*nhan|bachelor(?:'s)?(?:\\s+degree|\\s+of|\\s+in)?|(?-i:B\\.?Sc)|tốt\\s*nghiệp\\s*kỹ\\s*sư|bằng\\s*kỹ\\s*sư)(?![\\p{L}\\p{N}])"
+    );
+
+    private static final Pattern IN_SECTION_DAI_HOC_PATTERN = Pattern.compile(
+            "(?iu)(?<![\\p{L}\\p{N}])(?:kỹ\\s*sư|ky\\s*su|university|đh)(?![\\p{L}\\p{N}])"
     );
 
     private static final Pattern CAO_DANG_PATTERN = Pattern.compile(
@@ -90,7 +95,7 @@ public class EducationParser {
         }
 
         // Nếu nằm trong mục học vấn và có từ "kỹ sư" hoặc "university", công nhận đại học
-        if (inSection && Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:kỹ\\s*sư|ky\\s*su|university|đh)(?![\\p{L}\\p{N}])").matcher(text).find()) {
+        if (inSection && IN_SECTION_DAI_HOC_PATTERN.matcher(text).find()) {
             return "dai_hoc";
         }
 
@@ -109,7 +114,7 @@ public class EducationParser {
      */
     public static int getEducationRank(String level) {
         if (level == null) return 0;
-        return switch (level.toLowerCase().trim()) {
+        return switch (level.toLowerCase(Locale.ROOT).trim()) {
             case "tien_si" -> 5;
             case "thac_si" -> 4;
             case "dai_hoc" -> 3;
@@ -121,7 +126,7 @@ public class EducationParser {
 
     public static String getEducationDisplayName(String level) {
         if (level == null) return "Chưa xác định";
-        return switch (level.toLowerCase().trim()) {
+        return switch (level.toLowerCase(Locale.ROOT).trim()) {
             case "tien_si" -> "Tiến sĩ";
             case "thac_si" -> "Thạc sĩ";
             case "dai_hoc" -> "Đại học";

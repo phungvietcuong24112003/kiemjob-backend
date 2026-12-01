@@ -1,5 +1,6 @@
 package com.kiemjob.backend.ai.util;
 
+import com.kiemjob.backend.service.cvparser.CvParsingException;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
@@ -63,6 +64,10 @@ class PdfTextExtractorTest {
         assertTrue(result.contains("[phone]"));
         assertFalse(result.contains("hr@kiemjob.com"));
         assertFalse(result.contains("0912345678"));
+
+        String unmasked = extractor.extractText(pdfBytes, false);
+        assertTrue(unmasked.contains("hr@kiemjob.com"));
+        assertTrue(unmasked.contains("0912345678"));
     }
 
     @Test
@@ -134,31 +139,31 @@ class PdfTextExtractorTest {
     }
 
     @Test
-    @DisplayName("5. File PDF rỗng hoặc mảng byte null -> Ném ResponseStatusException 422")
+    @DisplayName("5. File PDF rỗng hoặc mảng byte null -> Ném CvParsingException NO_PDF")
     void testExtractText_EmptyBytes_Throws422() {
-        ResponseStatusException ex1 = assertThrows(ResponseStatusException.class, () ->
+        CvParsingException ex1 = assertThrows(CvParsingException.class, () ->
                 extractor.extractText(null)
         );
-        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, ex1.getStatusCode());
+        assertEquals(CvParsingException.ErrorCode.NO_PDF, ex1.getErrorCode());
 
-        ResponseStatusException ex2 = assertThrows(ResponseStatusException.class, () ->
+        CvParsingException ex2 = assertThrows(CvParsingException.class, () ->
                 extractor.extractText(new byte[0])
         );
-        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, ex2.getStatusCode());
+        assertEquals(CvParsingException.ErrorCode.NO_PDF, ex2.getErrorCode());
     }
 
     @Test
-    @DisplayName("6. File không phải định dạng PDF hợp lệ -> Ném ResponseStatusException 422")
+    @DisplayName("6. File không phải định dạng PDF hợp lệ -> Ném CvParsingException PARSE_ERROR")
     void testExtractText_InvalidPdfFormat_Throws422() {
         byte[] invalidBytes = "This is definitely not a PDF file content".getBytes();
-        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+        CvParsingException ex = assertThrows(CvParsingException.class, () ->
                 extractor.extractText(invalidBytes)
         );
-        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, ex.getStatusCode());
+        assertEquals(CvParsingException.ErrorCode.PARSE_ERROR, ex.getErrorCode());
     }
 
     @Test
-    @DisplayName("7. PDF bị khóa quyền trích xuất nội dung -> Ném ResponseStatusException 422")
+    @DisplayName("7. PDF bị khóa quyền trích xuất nội dung -> Ném CvParsingException ENCRYPTED")
     void testExtractText_LockedPermission_Throws422() throws IOException {
         byte[] lockedPdfBytes;
         try (PDDocument doc = new PDDocument()) {
@@ -182,10 +187,9 @@ class PdfTextExtractorTest {
             lockedPdfBytes = baos.toByteArray();
         }
 
-        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+        CvParsingException ex = assertThrows(CvParsingException.class, () ->
                 extractor.extractText(lockedPdfBytes)
         );
-        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, ex.getStatusCode());
-        assertTrue(ex.getReason() != null && ex.getReason().contains("khóa quyền"));
+        assertEquals(CvParsingException.ErrorCode.ENCRYPTED, ex.getErrorCode());
     }
 }

@@ -43,7 +43,7 @@ class RuleBasedCvAnalysisServiceTest {
     @Mock
     private PdfTextExtractor pdfTextExtractor;
     @Mock
-    private S3Client s3Client;
+    private org.springframework.beans.factory.ObjectProvider<S3Client> s3ClientProvider;
     @Mock
     private PlatformTransactionManager transactionManager;
 
@@ -88,7 +88,7 @@ class RuleBasedCvAnalysisServiceTest {
                 cvPdfFileRepository,
                 cvAnalysisRepository,
                 pdfTextExtractor,
-                s3Client,
+                s3ClientProvider,
                 objectMapper,
                 transactionManager,
                 cvCareerObjectiveRepository,
@@ -152,7 +152,7 @@ class RuleBasedCvAnalysisServiceTest {
 
         when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.of(pdfFile));
-        when(pdfTextExtractor.extractText(any())).thenReturn(sampleCvText);
+        when(pdfTextExtractor.extractText(any(), eq(false))).thenReturn(sampleCvText);
         when(cvRepository.findWithCandidateById(10L)).thenReturn(Optional.of(cv));
         when(cvAnalysisRepository.findByCv_Id(10L)).thenReturn(Optional.empty());
 
@@ -174,7 +174,7 @@ class RuleBasedCvAnalysisServiceTest {
         verify(cvAnalysisRepository).save(analysisCaptor.capture());
         CvAnalysis saved = analysisCaptor.getValue();
 
-        assertThat(saved.getPromptVersion()).isEqualTo("v2-rule-based");
+        assertThat(saved.getPromptVersion()).isEqualTo(RuleBasedCvAnalysisService.PARSER_VERSION);
         assertThat(saved.getContentHash()).isNotBlank();
         assertThat(saved.getParsedData().path("searchProfile").path("skills").isArray()).isTrue();
         assertThat(saved.getParsedData().path("searchProfile").path("skills").toString()).contains("java");
@@ -200,7 +200,7 @@ class RuleBasedCvAnalysisServiceTest {
     void testAnalyzeAndPublish_ThrowsNoTextWhenTooShort() {
         when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.of(pdfFile));
-        when(pdfTextExtractor.extractText(any())).thenReturn("Quá ngắn");
+        when(pdfTextExtractor.extractText(any(), eq(false))).thenReturn("Quá ngắn");
 
         assertThatThrownBy(() -> service.analyzeAndPublish(1L, 10L))
                 .isInstanceOf(CvParsingException.class)
@@ -215,8 +215,8 @@ class RuleBasedCvAnalysisServiceTest {
     void testAnalyzeAndPublish_ThrowsEncryptedWhenLocked() {
         when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.of(pdfFile));
-        when(pdfTextExtractor.extractText(any())).thenThrow(
-                new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "File PDF bị khóa quyền trích xuất nội dung.")
+        when(pdfTextExtractor.extractText(any(), eq(false))).thenThrow(
+                new CvParsingException(CvParsingException.ErrorCode.ENCRYPTED)
         );
 
         assertThatThrownBy(() -> service.analyzeAndPublish(1L, 10L))
@@ -233,19 +233,19 @@ class RuleBasedCvAnalysisServiceTest {
         String sampleCvText = "Nguyễn Văn A - Backend Developer với kỹ năng Java, Spring Boot, PostgreSQL tại Hà Nội. Kinh nghiệm 3 năm.";
         when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
         when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.of(pdfFile));
-        when(pdfTextExtractor.extractText(any())).thenReturn(sampleCvText);
+        when(pdfTextExtractor.extractText(any(), eq(false))).thenReturn(sampleCvText);
 
-        // Giả lập đã có CvAnalysis v2-rule-based với cùng hash
+        // Giả lập đã có CvAnalysis v3-rule-based với cùng hash (gồm PARSER_VERSION + tên + cvText)
         CvAnalysis existing = CvAnalysis.builder()
                 .id(99L)
                 .cv(cv)
                 .analysisStatus("completed")
-                .promptVersion("v2-rule-based")
-                .contentHash("082989b5c2bf94aa5df8d9bce410f970e704eb8bbecba82c9e89b27ea19b8852") // SHA256 of sampleCvText
+                .promptVersion(RuleBasedCvAnalysisService.PARSER_VERSION)
                 .build();
 
-        // Calculate real hash for test
-        String realHash = ReflectionTestUtils.invokeMethod(service, "sha256Hex", sampleCvText);
+        String realHash = RuleBasedCvAnalysisService.sha256Hex(
+                RuleBasedCvAnalysisService.PARSER_VERSION + "|Nguyễn Văn A|" + sampleCvText
+        );
         existing.setContentHash(realHash);
 
         when(cvAnalysisRepository.findByCv_Id(10L)).thenReturn(Optional.of(existing));
@@ -258,5 +258,68 @@ class RuleBasedCvAnalysisServiceTest {
         // Không gọi save mới trên CvAnalysis vì đã có kết quả hợp lệ
         verify(cvAnalysisRepository, never()).save(any(CvAnalysis.class));
         verify(cvRepository).resetOtherPublicCvs(1L, 10L);
+    }
+
+    @Test
+    @DisplayName("P1-6: CV tạo trên web tính yearsExperience & educationLevel từ dữ liệu có cấu trúc, không in chữ 'null'")
+    void testWebCreatedCvStructuredDataAndNoNullString() {
+        when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
+        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.empty());
+
+        CvWorkExperience exp = CvWorkExperience.builder()
+                .cv(cv)
+                .companyName("Công ty Công nghệ XYZ")
+                .position(null) // cố tình null để kiểm tra safe()
+                .startDate(java.time.LocalDate.of(2021, 1, 1))
+                .endDate(java.time.LocalDate.of(2022, 12, 31))
+                .isCurrent(false)
+                .description("Phát triển hệ thống Java, Spring Boot, PostgreSQL và Docker cho doanh nghiệp.")
+                .build();
+        CvEducation edu = CvEducation.builder()
+                .cv(cv)
+                .schoolName("Đại học Bách Khoa Hà Nội")
+                .startDate(java.time.LocalDate.of(2016, 9, 1))
+                .endDate(java.time.LocalDate.of(2020, 6, 1))
+                .rank("Giỏi")
+                .build();
+
+        when(cvWorkExperienceRepository.findByCv_IdOrderByStartDateDesc(10L)).thenReturn(java.util.List.of(exp));
+        when(cvEducationRepository.findByCv_IdOrderByStartDateDesc(10L)).thenReturn(java.util.List.of(edu));
+
+        String builtText = service.buildCvTextFromDatabase(10L, cv);
+        assertThat(builtText).doesNotContain("null");
+        assertThat(builtText).contains("01/2021 - 12/2022");
+
+        when(cvRepository.findWithCandidateById(10L)).thenReturn(Optional.of(cv));
+        when(cvAnalysisRepository.findByCv_Id(10L)).thenReturn(Optional.empty());
+        when(cvAnalysisRepository.save(any(CvAnalysis.class))).thenAnswer(inv -> {
+            CvAnalysis a = inv.getArgument(0);
+            ReflectionTestUtils.setField(a, "id", 88L);
+            return a;
+        });
+
+        CvAnalysisResponse res = service.analyzeAndPublish(1L, 10L);
+        assertThat(res.getParsedData().path("searchProfile").path("yearsExperience").asDouble()).isEqualTo(2.0);
+        assertThat(res.getParsedData().path("searchProfile").path("educationLevel").asText()).isEqualTo("dai_hoc");
+    }
+
+    @Test
+    @DisplayName("P2-13: Chặn Path Traversal khi đọc file PDF cục bộ")
+    void testPathTraversalBlocked() {
+        CvPdfFile traversalPdf = CvPdfFile.builder()
+                .id(101L)
+                .cvId(10L)
+                .bucketName("local")
+                .objectKey("../../etc/passwd")
+                .isCurrent(true)
+                .build();
+
+        when(cvRepository.findWithCandidateByIdAndCandidateId(10L, 1L)).thenReturn(Optional.of(cv));
+        when(cvPdfFileRepository.findByCvIdAndIsCurrentTrue(10L)).thenReturn(Optional.of(traversalPdf));
+
+        assertThatThrownBy(() -> service.analyzeAndPublish(1L, 10L))
+                .isInstanceOf(CvParsingException.class)
+                .satisfies(e -> assertThat(((CvParsingException) e).getErrorCode())
+                        .isEqualTo(CvParsingException.ErrorCode.NO_PDF));
     }
 }

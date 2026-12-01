@@ -1,12 +1,12 @@
 package com.kiemjob.backend.ai.util;
 
+import com.kiemjob.backend.service.cvparser.CvParsingException;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.text.PDFTextStripper;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.text.Normalizer;
@@ -51,27 +51,32 @@ public class PdfTextExtractor {
     );
 
     /**
-     * Trích xuất văn bản từ byte array của file PDF và làm sạch.
+     * Trích xuất văn bản từ byte array của file PDF và làm sạch (mặc định che PII cho luồng AI).
      */
     public String extractText(byte[] pdfBytes) {
+        return extractText(pdfBytes, true);
+    }
+
+    /**
+     * Trích xuất văn bản từ byte array của file PDF, làm sạch và tùy chọn che PII.
+     */
+    public String extractText(byte[] pdfBytes, boolean maskPii) {
         if (pdfBytes == null || pdfBytes.length == 0) {
-            throw new ResponseStatusException(
-                    HttpStatus.UNPROCESSABLE_ENTITY,
-                    "Dữ liệu file PDF trống."
-            );
+            throw new CvParsingException(CvParsingException.ErrorCode.NO_PDF);
         }
 
         try (PDDocument document = Loader.loadPDF(pdfBytes)) {
             if (document.getCurrentAccessPermission() != null
                     && !document.getCurrentAccessPermission().canExtractContent()) {
-                throw new ResponseStatusException(
-                        HttpStatus.UNPROCESSABLE_ENTITY,
-                        "File PDF bị khóa quyền trích xuất nội dung."
-                );
+                throw new CvParsingException(CvParsingException.ErrorCode.ENCRYPTED);
             }
 
             int totalPages = document.getNumberOfPages();
             int pagesToExtract = Math.min(totalPages, MAX_PAGES);
+            if (totalPages > MAX_PAGES) {
+                log.warn("File PDF có {} trang, vượt quá giới hạn {} trang nên chỉ trích xuất {} trang đầu.",
+                        totalPages, MAX_PAGES, MAX_PAGES);
+            }
 
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setSortByPosition(true);
@@ -79,22 +84,28 @@ public class PdfTextExtractor {
             stripper.setEndPage(pagesToExtract);
 
             String rawText = stripper.getText(document);
-            String cleanedText = cleanText(rawText);
+            String cleanedText = cleanText(rawText, maskPii);
 
             log.info("Đã trích xuất và làm sạch {} ký tự từ file PDF (Tổng số trang: {}, đã trích xuất: {} trang)",
                     cleanedText.length(), totalPages, pagesToExtract);
 
             return cleanedText;
-        } catch (ResponseStatusException rse) {
-            throw rse;
+        } catch (CvParsingException cpe) {
+            throw cpe;
+        } catch (InvalidPasswordException ex) {
+            log.warn("File PDF được bảo vệ bằng mật khẩu: {}", ex.getMessage());
+            throw new CvParsingException(CvParsingException.ErrorCode.ENCRYPTED);
         } catch (IOException ex) {
             log.error("Lỗi khi đọc file PDF: {}", ex.getMessage());
-            throw new ResponseStatusException(
-                    HttpStatus.UNPROCESSABLE_ENTITY,
-                    "Không thể đọc nội dung file PDF. File có thể bị hỏng hoặc sai định dạng: " + ex.getMessage(),
-                    ex
-            );
+            throw new CvParsingException(CvParsingException.ErrorCode.PARSE_ERROR);
         }
+    }
+
+    /**
+     * Làm sạch text và che PII (mặc định cho luồng AI).
+     */
+    public String cleanText(String text) {
+        return cleanText(text, true);
     }
 
     /**
@@ -102,9 +113,9 @@ public class PdfTextExtractor {
      * - Bỏ \u0000, \uFFFD và các ký tự điều khiển
      * - Chuẩn hóa Unicode NFC cho tiếng Việt
      * - Gộp khoảng trắng và dòng trống thừa
-     * - Che email và số điện thoại
+     * - Tùy chọn che email và số điện thoại
      */
-    public String cleanText(String text) {
+    public String cleanText(String text, boolean maskPii) {
         if (text == null || text.isBlank()) {
             return "";
         }
@@ -127,8 +138,10 @@ public class PdfTextExtractor {
         // 6. Gộp các dòng trống liên tiếp (tối đa 2 dấu xuống dòng)
         result = EXCESS_NEWLINES_PATTERN.matcher(result).replaceAll("\n\n");
 
-        // 7. Che email và số điện thoại để bảo vệ thông tin cá nhân
-        result = maskSensitiveInfo(result);
+        // 7. Che email và số điện thoại nếu được yêu cầu
+        if (maskPii) {
+            result = maskSensitiveInfo(result);
+        }
 
         return result.trim();
     }

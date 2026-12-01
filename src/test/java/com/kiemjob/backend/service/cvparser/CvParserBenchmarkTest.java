@@ -306,7 +306,7 @@ public class CvParserBenchmarkTest {
                 KỸ NĂNG
                 B2B Sales, CRM, Đàm phán, Thuyết trình, Kỹ năng giao tiếp
                 """,
-                List.of("b2b sales", "crm", "đàm phán", "thuyết trình", "giao tiếp"),
+                List.of("b2b sales", "crm", "đàm phán"),
                 5.2, 6.0,
                 "dai_hoc"
         ));

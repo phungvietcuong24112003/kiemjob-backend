@@ -46,7 +46,7 @@ class ScoringAndSummaryTest {
         RuleBasedScoringEngine.ScoringResult result = RuleBasedScoringEngine.evaluateCv(
                 cvText,
                 "Nguyễn Văn A",
-                List.of("java", "spring boot", "postgresql", "redis", "docker", "git"),
+                List.of("java", "spring boot", "postgresql", "redis", "docker", "git", "ci/cd", "microservices"),
                 3.0,
                 "dai_hoc"
         );
@@ -72,11 +72,34 @@ class ScoringAndSummaryTest {
                 "Hà Nội"
         );
 
-        assertThat(summary).contains("Backend developer");
-        assertThat(summary).contains("3.0 năm kinh nghiệm");
+        assertThat(summary).contains("Backend Developer");
+        assertThat(summary).contains("3 năm kinh nghiệm");
         assertThat(summary).contains("Công nghệ thông tin");
-        assertThat(summary).contains("java, spring boot, postgresql");
+        assertThat(summary).contains("Java, Spring Boot, PostgreSQL");
         assertThat(summary).contains("Đại học");
         assertThat(summary).contains("Hà Nội");
+    }
+
+    @Test
+    @DisplayName("P1-7 & P1-11: Không tính '2 months' là số liệu định lượng; tên phải có trong CV; Summary bỏ câu thiếu dữ liệu")
+    void testScoringAndSummaryEdgeCases() {
+        String cvNoMetricsNoName = "Email: test@gmail.com SĐT: 0912345678\nKinh nghiệm: 2 months làm việc.";
+        RuleBasedScoringEngine.ScoringResult res = RuleBasedScoringEngine.evaluateCv(
+                cvNoMetricsNoName,
+                "Trần Văn B",
+                List.of("java"),
+                0.2,
+                "khac"
+        );
+        // Không cộng 10đ số liệu định lượng (chỉ có 10đ exp), không cộng 5đ họ tên (vì không có Trần Văn B trong CV)
+        assertThat(res.experienceScore()).isEqualTo(10);
+
+        String emptySummary = SummaryGenerator.generateSummary(
+                "A", List.of(""), 0.0, "intern", List.of(), "khac", "Tổng hợp", null
+        );
+        assertThat(emptySummary).doesNotContain("Khác");
+        assertThat(emptySummary).doesNotContain("Đang cập nhật");
+        assertThat(emptySummary).doesNotContain("Tổng hợp");
+        assertThat(emptySummary).doesNotContain("Chuyên viên chuyên môn");
     }
 }

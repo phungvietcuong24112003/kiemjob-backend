@@ -11,9 +11,14 @@ import java.util.regex.Pattern;
  */
 public class JobTitleParser {
 
-    // Danh sách chức danh phổ biến
+    // Danh sách chức danh phổ biến (đầy đủ cả các chức danh trong EQUIVALENT_GROUPS)
     private static final List<String> COMMON_TITLES = List.of(
-            "backend developer", "frontend developer", "fullstack developer",
+            "backend developer", "java developer", "python developer", "nodejs developer", "golang developer",
+            "backend engineer", "lập trình viên backend",
+            "frontend developer", "react developer", "vue developer", "angular developer",
+            "frontend engineer", "lập trình viên frontend",
+            "fullstack developer", "full stack developer", "fullstack engineer", "lập trình viên fullstack",
+            "software engineer",
             "mobile developer", "ios developer", "android developer", "flutter developer",
             "devops engineer", "cloud engineer", "system engineer", "data engineer",
             "data analyst", "data scientist", "ai engineer", "machine learning engineer",
@@ -21,8 +26,24 @@ public class JobTitleParser {
             "ui/ux designer", "ui designer", "ux designer", "graphic designer",
             "product owner", "product manager", "scrum master", "project manager",
             "kế toán tổng hợp", "kế toán thuế", "kế toán nội bộ", "kế toán kho", "kế toán thanh toán",
-            "chuyên viên kinh doanh", "nhân viên kinh doanh", "b2b sales executive",
-            "chuyên viên marketing", "digital marketing executive", "content creator", "seo specialist"
+            "kế toán viên", "chuyên viên kế toán",
+            "chuyên viên kinh doanh", "nhân viên kinh doanh", "b2b sales executive", "sales executive",
+            "chuyên viên marketing", "digital marketing executive", "marketing specialist", "nhân viên marketing",
+            "content creator", "seo specialist"
+    );
+
+    private static final Map<String, Pattern> COMMON_TITLE_PATTERNS = new LinkedHashMap<>();
+
+    static {
+        for (String title : COMMON_TITLES) {
+            String regex = "(?iu)(?<![\\p{L}\\p{N}])" + Pattern.quote(title) + "(?![\\p{L}\\p{N}])";
+            COMMON_TITLE_PATTERNS.put(title, Pattern.compile(regex));
+        }
+    }
+
+    private static final Set<String> TITLE_STOP_WORDS = Set.of(
+            "senior", "junior", "fresher", "intern", "middle", "lead", "leader", "manager",
+            "nhân", "viên", "chuyên", "của", "và", "cho", "tại", "the", "for", "with", "and"
     );
 
     // Nhóm chức danh tương đương
@@ -37,27 +58,28 @@ public class JobTitleParser {
             Set.of("chuyên viên marketing", "digital marketing executive", "marketing specialist", "nhân viên marketing")
     );
 
-    // Regex cấp bậc (Seniority) với ranh giới từ và ngoại trừ "chính sách"
+    // Regex cấp bậc (Seniority) với ranh giới từ
     private static final Pattern INTERN_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:thực\\s*tập(?:\\s*sinh)?|intern(?:ship)?|trainee)(?![\\p{L}\\p{N}])");
     private static final Pattern FRESHER_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:fresher|mới\\s*tốt\\s*nghiệp|entry\\s*level)(?![\\p{L}\\p{N}])");
     private static final Pattern JUNIOR_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:junior|jr\\.?)(?![\\p{L}\\p{N}])");
-    // "chính" chỉ khớp khi KHÔNG theo sau bởi "sách"
-    private static final Pattern SENIOR_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:senior|sr\\.?|chuyên\\s*viên\\s*chính|kỹ\\s*sư\\s*chính)(?![\\p{L}\\p{N}])|(?iu)(?<![\\p{L}\\p{N}])chính(?![\\p{L}\\p{N}])(?!\\s*sách)");
+    private static final Pattern SENIOR_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:senior|sr\\.?|chuyên\\s*viên\\s*chính|kỹ\\s*sư\\s*chính|kế\\s*toán\\s*chính)(?![\\p{L}\\p{N}])");
     private static final Pattern LEAD_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:team\\s*lead|tech\\s*lead|trưởng\\s*nhóm|leader)(?![\\p{L}\\p{N}])");
-    private static final Pattern MANAGER_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:trưởng\\s*phòng|quản\\s*lý|manager|director|giám\\s*đốc|head\\s*of)(?![\\p{L}\\p{N}])");
+    private static final Pattern MANAGER_TITLE_PATTERN = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])(?:trưởng\\s*phòng|quản\\s*lý|manager|director|giám\\s*đốc|head\\s*of)(?![\\p{L}\\p{N}])");
+    private static final Pattern NON_MANAGER_SKILL_PHRASE = Pattern.compile("(?iu)(?:kỹ\\s*năng\\s+quản\\s*lý|quản\\s*lý\\s+thời\\s*gian)");
+    private static final Pattern POSITION_LABEL_LINE = Pattern.compile("(?iu)(?:vị\\s*trí|position|chức\\s*danh|role|title)\\s*[:\\-|]");
 
     public static List<String> extractJobTitles(String fullText) {
         if (fullText == null || fullText.isBlank()) {
             return Collections.emptyList();
         }
 
-        String lower = fullText.toLowerCase();
+        String lower = java.text.Normalizer.normalize(fullText, java.text.Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT);
         Set<String> titlesFound = new LinkedHashSet<>();
 
-        for (String title : COMMON_TITLES) {
-            String regex = "(?i)(?<![\\p{L}\\p{N}])" + Pattern.quote(title) + "(?![\\p{L}\\p{N}])";
-            if (Pattern.compile(regex).matcher(lower).find()) {
-                titlesFound.add(title);
+        for (Map.Entry<String, Pattern> entry : COMMON_TITLE_PATTERNS.entrySet()) {
+            if (entry.getValue().matcher(lower).find()) {
+                titlesFound.add(entry.getKey());
             }
         }
 
@@ -65,18 +87,32 @@ public class JobTitleParser {
     }
 
     public static String parseSeniority(String text, Double yearsExperience) {
+        return parseSeniority(text, yearsExperience, yearsExperience != null && yearsExperience > 0.0);
+    }
+
+    public static String parseSeniorityFromExperience(String text, ExperienceParser.ExperienceResult expResult) {
+        Double years = expResult != null ? expResult.yearsExperience() : null;
+        boolean found = expResult != null && expResult.found();
+        return parseSeniority(text, years, found);
+    }
+
+    public static String parseSeniority(String text, Double yearsExperience, boolean experienceFound) {
         if (text == null) text = "";
 
-        // Ưu tiên phát hiện cấp bậc từ từ khóa
-        if (MANAGER_PATTERN.matcher(text).find()) return "manager";
-        if (LEAD_PATTERN.matcher(text).find()) return "lead";
-        if (SENIOR_PATTERN.matcher(text).find()) return "senior";
-        if (JUNIOR_PATTERN.matcher(text).find()) return "junior";
-        if (FRESHER_PATTERN.matcher(text).find()) return "fresher";
-        if (INTERN_PATTERN.matcher(text).find()) return "intern";
+        String keywordSeniority = detectKeywordSeniority(text);
 
-        // Suy luận dựa trên số năm kinh nghiệm nếu không có từ khóa
-        if (yearsExperience != null) {
+        // Nếu số năm kinh nghiệm < 1 mà từ khóa ra senior/lead/manager -> mâu thuẫn dữ liệu -> hạ về unknown
+        if (yearsExperience != null && yearsExperience < 1.0
+                && ("manager".equals(keywordSeniority) || "lead".equals(keywordSeniority) || "senior".equals(keywordSeniority))) {
+            return "unknown";
+        }
+
+        if (keywordSeniority != null) {
+            return keywordSeniority;
+        }
+
+        // Suy luận dựa trên số năm kinh nghiệm khi thực sự tìm được khoảng thời gian/kinh nghiệm
+        if (experienceFound && yearsExperience != null) {
             if (yearsExperience >= 5.0) return "senior";
             if (yearsExperience >= 2.0) return "middle";
             if (yearsExperience >= 1.0) return "junior";
@@ -85,6 +121,39 @@ public class JobTitleParser {
         }
 
         return "unknown";
+    }
+
+    private static String detectKeywordSeniority(String text) {
+        if (hasManagerInTitleOrPosition(text)) return "manager";
+        if (LEAD_PATTERN.matcher(text).find()) return "lead";
+        if (SENIOR_PATTERN.matcher(text).find()) return "senior";
+        if (JUNIOR_PATTERN.matcher(text).find()) return "junior";
+        if (FRESHER_PATTERN.matcher(text).find()) return "fresher";
+        if (INTERN_PATTERN.matcher(text).find()) return "intern";
+        return null;
+    }
+
+    private static boolean hasManagerInTitleOrPosition(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String[] lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        int nonEmptyCount = 0;
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            nonEmptyCount++;
+            // Chỉ xét các dòng headline đầu CV (5 dòng đầu không rỗng) hoặc dòng chứa nhãn Vị trí/Position/Chức danh
+            boolean isHeaderLine = nonEmptyCount <= 5;
+            boolean isPositionLine = POSITION_LABEL_LINE.matcher(line).find();
+            if (isHeaderLine || isPositionLine) {
+                String cleanedLine = NON_MANAGER_SKILL_PHRASE.matcher(line).replaceAll(" ");
+                if (MANAGER_TITLE_PATTERN.matcher(cleanedLine).find()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -99,18 +168,28 @@ public class JobTitleParser {
             return 1.0;
         }
 
-        String reqNorm = requestedTitle.trim().toLowerCase();
+        String reqNorm = java.text.Normalizer.normalize(requestedTitle.trim(), java.text.Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT);
         List<String> allCvTitles = new ArrayList<>();
-        if (cvTitles != null) allCvTitles.addAll(cvTitles);
-        if (cvHeadline != null && !cvHeadline.isBlank()) allCvTitles.add(cvHeadline.trim().toLowerCase());
+        if (cvTitles != null) {
+            for (String t : cvTitles) {
+                if (t != null && !t.isBlank() && t.trim().length() >= 3) {
+                    allCvTitles.add(java.text.Normalizer.normalize(t.trim(), java.text.Normalizer.Form.NFC)
+                            .toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (cvHeadline != null && !cvHeadline.isBlank() && cvHeadline.trim().length() >= 3) {
+            allCvTitles.add(java.text.Normalizer.normalize(cvHeadline.trim(), java.text.Normalizer.Form.NFC)
+                    .toLowerCase(Locale.ROOT));
+        }
 
         if (allCvTitles.isEmpty()) {
             return 0.0;
         }
 
         double maxScore = 0.0;
-        for (String cvTitle : allCvTitles) {
-            String normCv = cvTitle.trim().toLowerCase();
+        for (String normCv : allCvTitles) {
             if (normCv.contains(reqNorm) || reqNorm.contains(normCv)) {
                 return 1.0;
             }
@@ -124,10 +203,10 @@ public class JobTitleParser {
                 }
             }
 
-            // Kiểm tra từ khóa chung cơ bản
+            // Kiểm tra từ khóa chung cơ bản (loại bỏ stop-word và từ cấp bậc)
             String[] reqWords = reqNorm.split("\\s+");
             for (String rw : reqWords) {
-                if (rw.length() >= 3 && normCv.contains(rw)) {
+                if (rw.length() >= 3 && !TITLE_STOP_WORDS.contains(rw) && normCv.contains(rw)) {
                     maxScore = Math.max(maxScore, 0.4);
                 }
             }

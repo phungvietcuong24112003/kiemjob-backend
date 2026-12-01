@@ -54,4 +54,14 @@ class EducationParserTest {
         String level = EducationParser.parseEducation(cvText);
         assertThat(level).isEqualTo("khac");
     }
+
+    @Test
+    @DisplayName("P0-3: Không bắt nhầm MS Office, Ba Đình, Scrum Master; nhận dạng Học viện, Cao học, tiêu đề === HỌC VẤN ===")
+    void testFalsePositivesAndSectionHeaders() {
+        assertThat(EducationParser.parseEducation("Đại học Bách Khoa\nKỹ năng: MS Office, Java")).isEqualTo("dai_hoc");
+        assertThat(EducationParser.parseEducation("Địa chỉ: Ba Đình, Hà Nội")).isNotEqualTo("dai_hoc");
+        assertThat(EducationParser.parseEducation("Chứng chỉ Scrum Master")).isNotEqualTo("thac_si");
+        assertThat(EducationParser.parseEducation("=== HỌC VẤN ===\nHọc viện Công nghệ Bưu chính Viễn thông")).isEqualTo("dai_hoc");
+        assertThat(EducationParser.parseEducation("Học vấn (Education): Cao học Kinh tế")).isEqualTo("thac_si");
+    }
 }

@@ -38,7 +38,8 @@ class SkillDictionaryTest {
 
         List<String> skills = SkillDictionary.extractSkills(cvText);
 
-        assertThat(skills).contains("java", "spring boot", "postgresql", "redis", "mysql", "git", "docker", "kubernetes", "tiếng anh");
+        assertThat(skills).contains("java", "spring boot", "postgresql", "redis", "mysql", "git", "docker", "kubernetes");
+        assertThat(skills).doesNotContain("tiếng anh");
     }
 
     @Test
@@ -70,5 +71,14 @@ class SkillDictionaryTest {
     @DisplayName("Từ điển có hơn 200 kỹ năng")
     void testDictionarySize() {
         assertThat(SkillDictionary.getAllKnownSkills().size()).isGreaterThanOrEqualTo(100);
+    }
+
+    @Test
+    @DisplayName("P0-4: Lọc alias yếu/nhiễu (500 ml, Fast learner, email .net) và nhận C trong danh sách")
+    void testWeakAliasesAndNoisyText() {
+        assertThat(SkillDictionary.extractSkills("500 ml")).doesNotContain("machine learning");
+        assertThat(SkillDictionary.extractSkills("Fast learner")).doesNotContain("fast");
+        assertThat(SkillDictionary.extractSkills("Programming Languages: Java, C, Python")).contains("c");
+        assertThat(SkillDictionary.extractSkills("Liên hệ: a@abc.net")).doesNotContain(".net");
     }
 }
