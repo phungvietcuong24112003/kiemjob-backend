@@ -20,9 +20,9 @@ public class JobModerationController {
         this.jobModerationService = jobModerationService;
     }
 
-    // Chạy AI kiểm duyệt bài tuyển dụng
+    // Chạy AI kiểm duyệt bài tuyển dụng (chỉ Admin chủ động kích hoạt)
     @PostMapping("/check")
-    @PreAuthorize("hasAnyRole('RECRUITER', 'ADMIN')")
+    @PreAuthorize("hasRole('ADMIN')")
     public JobModerationResponse checkJob(
             @PathVariable Long jobId,
             Authentication authentication

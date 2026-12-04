@@ -11,5 +11,6 @@ import org.springframework.context.annotation.Configuration;
 @Setter
 public class AiModerationProperties {
     private String baseUrl = "https://kiemjob-ai-moderation.onrender.com";
-    private int timeout = 30000;
+    private int timeout = 45000;
+    private long batchDelayMs = 1500;
 }

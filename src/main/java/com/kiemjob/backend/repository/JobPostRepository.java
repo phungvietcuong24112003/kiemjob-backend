@@ -223,4 +223,21 @@ public interface JobPostRepository extends JpaRepository<JobPost, Long>, JpaSpec
         ORDER BY j.paidUntil ASC
         """)
     List<Long> findCandidateExpiredPaidJobIds(@Param("now") LocalDateTime now, Pageable pageable);
+
+    @Query(value = """
+        SELECT jp.id
+        FROM job_posts jp
+        LEFT JOIN LATERAL (
+            SELECT jm.moderation_status
+            FROM job_moderations jm
+            WHERE jm.job_id = jp.id
+            ORDER BY jm.created_at DESC, jm.id DESC
+            LIMIT 1
+        ) latest_jm ON true
+        WHERE jp.status = 'draft'
+          AND jp.moderation_status = 'PENDING_REVIEW'
+          AND (latest_jm.moderation_status IS NULL OR latest_jm.moderation_status = 'error')
+        ORDER BY jp.id ASC
+        """, nativeQuery = true)
+    List<Long> findPendingJobIdsForAiModeration();
 }

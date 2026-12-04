@@ -23,10 +23,19 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Service
 public class JobModerationService {
@@ -40,6 +49,14 @@ public class JobModerationService {
     private final ObjectMapper objectMapper;
     private final AccountRepository accountRepository;
     private final RecruiterRepository recruiterRepository;
+    private final TransactionTemplate readTxTemplate;
+    private final TransactionTemplate writeTxTemplate;
+
+    /**
+     * Khóa dùng chung cho mọi thao tác gọi AI Moderation (chấm đơn và chấm hàng loạt).
+     * Đảm bảo tuyệt đối không có 2 request AI chạy đồng thời.
+     */
+    private final ReentrantLock aiExecutionLock = new ReentrantLock();
 
     @org.springframework.beans.factory.annotation.Value("${moderation.max-checks-per-hour:5}")
     private int maxChecksPerHour = 5;
@@ -51,7 +68,8 @@ public class JobModerationService {
             AiModerationService aiModerationService,
             ObjectMapper objectMapper,
             AccountRepository accountRepository,
-            RecruiterRepository recruiterRepository) {
+            RecruiterRepository recruiterRepository,
+            PlatformTransactionManager transactionManager) {
         this.jobPostRepository = jobPostRepository;
         this.jobDetailRepository = jobDetailRepository;
         this.jobModerationRepository = jobModerationRepository;
@@ -59,40 +77,169 @@ public class JobModerationService {
         this.objectMapper = objectMapper;
         this.accountRepository = accountRepository;
         this.recruiterRepository = recruiterRepository;
+
+        this.readTxTemplate = new TransactionTemplate(transactionManager);
+        this.readTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readTxTemplate.setReadOnly(true);
+
+        this.writeTxTemplate = new TransactionTemplate(transactionManager);
+        this.writeTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
+
+    public enum BatchItemOutcome {
+        SUCCEEDED,
+        FAILED,
+        SKIPPED
+    }
+
+    public record BatchItemResult(
+            BatchItemOutcome outcome,
+            JobModerationResponse response,
+            String errorMessage
+    ) {}
+
+    private record JobContentSnapshot(
+            String title,
+            String description,
+            String contentHash,
+            boolean eligibleForBatch
+    ) {}
+
+    private record AiCallOutcome(
+            AiModerationResponse aiResponse,
+            String errorMessage
+    ) {
+        boolean isSuccess() {
+            return errorMessage == null;
+        }
     }
 
     /**
-     * Chạy kiểm duyệt AI cho bài tuyển dụng với kiểm tra quyền
+     * Chạy kiểm duyệt AI cho bài tuyển dụng với kiểm tra quyền và khóa đồng bộ AI.
      */
-    @Transactional
     public JobModerationResponse checkJob(Long jobId, String userEmail) {
-        // 1. Lấy bài tuyển dụng
-        JobPost jobPost = jobPostRepository.findById(jobId)
-                .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND,
-                        "Không tìm thấy bài tuyển dụng ID: " + jobId
-                ));
-
-        // 2. Xác thực và kiểm tra quyền truy cập của người dùng
-        Account account = validateAccess(jobPost, userEmail);
-        boolean isAdmin = "admin".equalsIgnoreCase(account.getRole());
-
-        // 2.1 Giới hạn tần suất kiểm duyệt cho mỗi tin tuyển dụng (Admin được miễn trừ để có thể kiểm thử và chạy lại kiểm duyệt)
-        if (!isAdmin) {
-            java.time.LocalDateTime oneHourAgo = java.time.LocalDateTime.now().minusHours(1);
-            long recentChecks = jobModerationRepository.countByJobPost_IdAndCreatedAtAfter(jobId, oneHourAgo);
-            if (recentChecks >= maxChecksPerHour) {
+        boolean locked = false;
+        try {
+            locked = aiExecutionLock.tryLock(3, TimeUnit.SECONDS);
+            if (!locked) {
                 throw new ResponseStatusException(
-                        HttpStatus.TOO_MANY_REQUESTS,
-                        "Bài tuyển dụng ID " + jobId + " đã vượt quá giới hạn " + maxChecksPerHour + " lần kiểm duyệt trong 1 giờ. Vui lòng thử lại sau."
+                        HttpStatus.CONFLICT,
+                        "Hệ thống AI đang bận xử lý một yêu cầu khác, vui lòng thử lại sau giây lát."
                 );
             }
+
+            // Pha 1: Đọc dữ liệu, kiểm tra quyền và tính contentHash (transaction read-only ngắn)
+            JobContentSnapshot snapshot = readTxTemplate.execute(status -> {
+                JobPost jobPost = jobPostRepository.findById(jobId)
+                        .orElseThrow(() -> new ResponseStatusException(
+                                HttpStatus.NOT_FOUND,
+                                "Không tìm thấy bài tuyển dụng ID: " + jobId
+                        ));
+
+                Account account = validateAccess(jobPost, userEmail);
+                boolean isAdmin = "admin".equalsIgnoreCase(account.getRole());
+
+                if (!isAdmin) {
+                    java.time.LocalDateTime oneHourAgo = java.time.LocalDateTime.now().minusHours(1);
+                    long recentChecks = jobModerationRepository.countByJobPost_IdAndCreatedAtAfter(jobId, oneHourAgo);
+                    if (recentChecks >= maxChecksPerHour) {
+                        throw new ResponseStatusException(
+                                HttpStatus.TOO_MANY_REQUESTS,
+                                "Bài tuyển dụng ID " + jobId + " đã vượt quá giới hạn " + maxChecksPerHour + " lần kiểm duyệt trong 1 giờ. Vui lòng thử lại sau."
+                        );
+                    }
+                }
+
+                return buildSnapshot(jobPost);
+            });
+
+            // Pha 2: Gọi AI Service (ngoài DB transaction, bên trong aiExecutionLock)
+            AiCallOutcome aiOutcome = executeAiCall(jobId, snapshot.title(), snapshot.description());
+
+            // Pha 3: Kiểm tra contentHash trước khi lưu (transaction ghi ngắn mới)
+            return writeTxTemplate.execute(status -> {
+                JobPost latestPost = jobPostRepository.findById(jobId)
+                        .orElseThrow(() -> new ResponseStatusException(
+                                HttpStatus.NOT_FOUND,
+                                "Không tìm thấy bài tuyển dụng ID: " + jobId
+                        ));
+                JobContentSnapshot latestSnapshot = buildSnapshot(latestPost);
+                if (!snapshot.contentHash().equals(latestSnapshot.contentHash())) {
+                    throw new ResponseStatusException(
+                            HttpStatus.CONFLICT,
+                            "Nội dung tin tuyển dụng vừa được chỉnh sửa trong lúc AI đang phân tích, vui lòng chấm điểm lại."
+                    );
+                }
+
+                JobModeration saved = saveModerationResult(latestPost, aiOutcome);
+                return JobModerationResponse.fromEntity(saved);
+            });
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Yêu cầu chấm điểm AI bị gián đoạn.");
+        } finally {
+            if (locked) {
+                aiExecutionLock.unlock();
+            }
         }
+    }
 
-        // 3. Lấy toàn bộ nội dung chi tiết
-        List<JobDetail> details = jobDetailRepository.findByJobPost_IdOrderByIdAsc(jobId);
+    /**
+     * Chạy kiểm duyệt AI cho 1 tin trong hàng loạt (Batch).
+     * Sử dụng chung aiExecutionLock với checkJob để đảm bảo không có 2 request AI chạy đồng thời.
+     * Lỗi AI Service được lưu thành 'error' và trả về FAILED; lỗi DB/hệ thống sẽ ném exception để Batch dừng an toàn.
+     */
+    public BatchItemResult checkJobForBatch(Long jobId) {
+        aiExecutionLock.lock();
+        try {
+            // Pha 1: Đọc dữ liệu và kiểm tra điều kiện PENDING_REVIEW (transaction read-only ngắn)
+            JobContentSnapshot snapshot = readTxTemplate.execute(status -> {
+                JobPost jobPost = jobPostRepository.findById(jobId).orElse(null);
+                if (jobPost == null || !isEligibleForBatch(jobPost)) {
+                    return null;
+                }
+                return buildSnapshot(jobPost);
+            });
 
-        // 4. Ghép nội dung các phần thành description (tiêu đề và nội dung chi tiết)
+            if (snapshot == null) {
+                return new BatchItemResult(BatchItemOutcome.SKIPPED, null, "Tin không còn ở trạng thái chờ duyệt");
+            }
+
+            // Pha 2: Gọi AI Service (ngoài DB transaction, bên trong aiExecutionLock)
+            AiCallOutcome aiOutcome = executeAiCall(jobId, snapshot.title(), snapshot.description());
+
+            // Pha 3: Kiểm tra lại trạng thái và contentHash trước khi lưu (transaction ghi ngắn mới)
+            return writeTxTemplate.execute(status -> {
+                JobPost latestPost = jobPostRepository.findById(jobId).orElse(null);
+                if (latestPost == null || !isEligibleForBatch(latestPost)) {
+                    return new BatchItemResult(BatchItemOutcome.SKIPPED, null, "Tin đã được duyệt, từ chối hoặc xóa trong lúc chờ AI");
+                }
+
+                JobContentSnapshot latestSnapshot = buildSnapshot(latestPost);
+                if (!snapshot.contentHash().equals(latestSnapshot.contentHash())) {
+                    log.info("Bỏ qua lưu kết quả AI cho job {} do nội dung đã bị chỉnh sửa trong lúc AI đang phân tích.", jobId);
+                    return new BatchItemResult(BatchItemOutcome.SKIPPED, null, "Nội dung tin đã thay đổi trong lúc AI phân tích");
+                }
+
+                JobModeration saved = saveModerationResult(latestPost, aiOutcome);
+                JobModerationResponse response = JobModerationResponse.fromEntity(saved);
+                if ("error".equalsIgnoreCase(saved.getModerationStatus())) {
+                    return new BatchItemResult(BatchItemOutcome.FAILED, response, aiOutcome.errorMessage());
+                }
+                return new BatchItemResult(BatchItemOutcome.SUCCEEDED, response, null);
+            });
+        } finally {
+            aiExecutionLock.unlock();
+        }
+    }
+
+    private boolean isEligibleForBatch(JobPost jobPost) {
+        return "draft".equalsIgnoreCase(jobPost.getStatus())
+                && "PENDING_REVIEW".equalsIgnoreCase(jobPost.getModerationStatus());
+    }
+
+    private JobContentSnapshot buildSnapshot(JobPost jobPost) {
+        List<JobDetail> details = jobDetailRepository.findByJobPost_IdOrderByIdAsc(jobPost.getId());
         StringBuilder description = new StringBuilder();
         if (!details.isEmpty()) {
             for (JobDetail detail : details) {
@@ -103,53 +250,64 @@ public class JobModerationService {
                 description.append("\n\n");
             }
         } else {
-            // Trường hợp bài đăng chưa có chi tiết riêng biệt, sử dụng thông tin cơ bản
             description.append(jobPost.getTitle());
             if (jobPost.getEducationalRequirement() != null) {
                 description.append("\nYêu cầu học vấn: ").append(jobPost.getEducationalRequirement());
             }
         }
 
-        // 5. Chuẩn bị thực thể kiểm duyệt
+        String title = jobPost.getTitle() != null ? jobPost.getTitle() : "";
+        String descStr = description.toString();
+        String hash = computeContentHash(title + "\n" + descStr);
+        return new JobContentSnapshot(title, descStr, hash, isEligibleForBatch(jobPost));
+    }
+
+    private String computeContentHash(String content) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] encoded = digest.digest(content.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(encoded);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Không hỗ trợ thuật toán SHA-256", e);
+        }
+    }
+
+    private AiCallOutcome executeAiCall(Long jobId, String title, String description) {
+        try {
+            AiModerationResponse aiResponse = aiModerationService.moderate(title, description);
+            return new AiCallOutcome(aiResponse, null);
+        } catch (Exception exception) {
+            log.error("Lỗi khi kết nối hoặc xử lý kết quả từ AI Moderation Service cho job {}: {}", jobId, exception.getMessage());
+            String errorMsg = exception.getMessage() != null
+                    ? exception.getMessage()
+                    : exception.getClass().getSimpleName();
+            return new AiCallOutcome(null, sanitizeErrorMessage(errorMsg));
+        }
+    }
+
+    private JobModeration saveModerationResult(JobPost jobPost, AiCallOutcome aiOutcome) {
         JobModeration moderation = new JobModeration();
         moderation.setJobPost(jobPost);
 
-        try {
-            // 6. Gọi AI Moderation Service
-            AiModerationResponse aiResponse = aiModerationService.moderate(
-                    jobPost.getTitle(),
-                    description.toString()
-            );
-
-            // 7. Chuyển kết quả AI thành JsonNode của Jackson
+        if (aiOutcome.isSuccess()) {
+            AiModerationResponse aiResponse = aiOutcome.aiResponse();
             JsonNode result = objectMapper.valueToTree(aiResponse);
             moderation.setResult(result);
 
-            // 8. Xác định trạng thái kiểm duyệt dựa trên 6 nhãn
             boolean hasRisk = aiResponse != null
                     && aiResponse.results() != null
                     && aiResponse.results().values().stream().anyMatch(this::hasRiskPrediction);
 
             moderation.setModerationStatus(hasRisk ? "pending_review" : "passed");
-
-        } catch (Exception exception) {
-            log.error("Lỗi khi kết nối hoặc xử lý kết quả từ AI Moderation Service cho job {}: {}", jobId, exception.getMessage());
-
+        } else {
             ObjectNode errorResult = objectMapper.createObjectNode();
-            String errorMsg = exception.getMessage() != null
-                    ? exception.getMessage()
-                    : exception.getClass().getSimpleName();
-            errorResult.put("error", sanitizeErrorMessage(errorMsg));
+            errorResult.put("error", aiOutcome.errorMessage());
             errorResult.put("status", "FAILED");
-
-            // Fail-safe: Luôn gán status là error và KHÔNG cho bài đăng tự động qua khi xảy ra sự cố
             moderation.setResult(errorResult);
             moderation.setModerationStatus("error");
         }
 
-        // 9. Lưu kết quả kiểm duyệt vào PostgreSQL JSONB
-        JobModeration saved = jobModerationRepository.save(moderation);
-        return JobModerationResponse.fromEntity(saved);
+        return jobModerationRepository.save(moderation);
     }
 
     /**
