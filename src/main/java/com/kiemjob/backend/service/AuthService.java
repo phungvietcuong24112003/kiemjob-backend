@@ -254,7 +254,10 @@ public class AuthService {
 
         Account account = accountOpt.get();
         if (account.isEmailVerified()) {
-            return new AuthMessageResponse("Email đã được xác minh");
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Email đã được xác minh"
+            );
         }
 
         issueVerificationOtp(account);
