@@ -476,8 +476,8 @@ public class JobPostService {
                         .setParameter("jobId", id)
                         .executeUpdate();
             }
-            if (jobPostSearchRepository != null) {
-                jobPostSearchRepository.deleteById(id);
+            if (jobSearchIndexService != null) {
+                jobSearchIndexService.deleteByJobPostId(id);
             }
             jobAddressRepository.deleteByJobPost_Id(id);
             postSpecializationRepository.deleteByJobPost_Id(id);

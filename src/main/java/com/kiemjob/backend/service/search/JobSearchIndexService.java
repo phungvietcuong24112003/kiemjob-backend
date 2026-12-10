@@ -194,4 +194,15 @@ public class JobSearchIndexService {
 
         jdbcTemplate.update(UPSERT_SQL, params);
     }
+
+    @Transactional
+    public void deleteByJobPostId(Long jobPostId) {
+        if (jobPostId == null) {
+            return;
+        }
+        jdbcTemplate.update(
+                "DELETE FROM job_post_search_docs WHERE job_post_id = :jobPostId",
+                new MapSqlParameterSource("jobPostId", jobPostId)
+        );
+    }
 }

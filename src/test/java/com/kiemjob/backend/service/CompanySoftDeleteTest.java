@@ -78,7 +78,7 @@ class CompanySoftDeleteTest {
         verify(companyRepository).save(company);
         verify(jobPostRepository).closeActiveAndDraftJobsByCompanyId(1L);
         verify(jobPostRepository).clearFeaturedForCompanyJobs(1L);
-        verify(companyRepository, never()).delete(any());
+        verify(companyRepository, never()).delete(any(Company.class));
     }
 
     @Test
@@ -144,7 +144,7 @@ class CompanySoftDeleteTest {
         );
         assertEquals(HttpStatus.CONFLICT, ex.getStatusCode());
         assertTrue(ex.getReason().contains("đơn ứng tuyển"));
-        verify(companyRepository, never()).delete(any());
+        verify(companyRepository, never()).delete(any(Company.class));
     }
 
     @Test
