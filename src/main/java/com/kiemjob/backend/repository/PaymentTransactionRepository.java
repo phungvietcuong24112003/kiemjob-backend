@@ -23,4 +23,6 @@ public interface PaymentTransactionRepository
     );
 
     boolean existsByOrder_IdAndStatus(Long orderId, String status);
+
+    void deleteAllByOrder_Id(Long orderId);
 }

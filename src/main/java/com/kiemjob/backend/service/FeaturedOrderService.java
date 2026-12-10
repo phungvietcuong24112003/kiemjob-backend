@@ -18,9 +18,11 @@ import com.kiemjob.backend.repository.PaymentTransactionRepository;
 import com.kiemjob.backend.repository.RecruiterRepository;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -32,6 +34,7 @@ import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class FeaturedOrderService {
@@ -278,6 +281,34 @@ public class FeaturedOrderService {
                 order.getCancelledAt(),
                 order.getRefundedAt()
         );
+    }
+
+    /**
+     * Tự động xóa các hóa đơn gói nổi bật ở trạng thái chờ thanh toán (pending) sau 10 phút.
+     */
+    @Scheduled(fixedDelay = 60_000)
+    @Transactional
+    public void cleanupExpiredPendingOrders() {
+        LocalDateTime cutoff = LocalDateTime.now().minusMinutes(10);
+        List<FeaturedOrder> expiredOrders =
+                featuredOrderRepository.findAllByStatusAndCreatedAtBefore("pending", cutoff);
+        if (expiredOrders.isEmpty()) {
+            return;
+        }
+        int deletedCount = 0;
+        for (FeaturedOrder order : expiredOrders) {
+            boolean hasPaidTxn =
+                    paymentTransactionRepository.existsByOrder_IdAndStatus(order.getId(), "paid")
+                    || paymentTransactionRepository.existsByOrder_IdAndStatus(order.getId(), "success");
+            if (!hasPaidTxn) {
+                paymentTransactionRepository.deleteAllByOrder_Id(order.getId());
+                featuredOrderRepository.delete(order);
+                deletedCount++;
+            }
+        }
+        if (deletedCount > 0) {
+            log.info("Đã tự động xóa {} hóa đơn chờ thanh toán (pending) quá 10 phút", deletedCount);
+        }
     }
 
     private String sha256(String value) {

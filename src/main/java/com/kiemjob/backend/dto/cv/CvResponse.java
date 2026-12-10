@@ -1,6 +1,7 @@
 package com.kiemjob.backend.dto.cv;
 
 import com.kiemjob.backend.entity.Cv;
+import com.kiemjob.backend.service.CvService;
 import lombok.Builder;
 import lombok.Getter;
 
@@ -23,7 +24,7 @@ public class CvResponse {
         return CvResponse.builder()
                 .id(cv.getId())
                 .candidateId(cv.getCandidate() != null ? cv.getCandidate().getId() : null)
-                .title(cv.getTitle())
+                .title(CvService.stripHiddenPrefix(cv.getTitle()))
                 .isPublic(Boolean.TRUE.equals(cv.getIsPublic()))
                 .hasPdf(hasPdf)
                 .isWebCreated(!hasPdf)

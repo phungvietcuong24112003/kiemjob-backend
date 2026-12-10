@@ -44,9 +44,10 @@ public class CvPdfController {
     @GetMapping("/download")
     @PreAuthorize("hasAnyRole('ADMIN', 'CANDIDATE', 'RECRUITER')")
     public ResponseEntity<Map<String, String>> download(
-            @PathVariable Long cvId) {
+            @PathVariable Long cvId,
+            @RequestParam(defaultValue = "false") boolean attachment) {
         cvOwnershipService.checkCvReadAccess(cvId, null);
-        String url = cvPdfService.getDownloadUrl(cvId);
+        String url = cvPdfService.getDownloadUrl(cvId, attachment);
         return ResponseEntity.ok(Map.of("downloadUrl", url));
     }
 

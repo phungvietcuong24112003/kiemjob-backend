@@ -151,7 +151,7 @@ public class CvPdfService {
 
                         return CvPdfUploadResponse.builder()
                                         .file(toResponse(saved))
-                                        .downloadUrl(createDownloadUrl(saved))
+                                        .downloadUrl(createDownloadUrl(saved, false))
                                         .build();
 
                 } catch (RuntimeException e) {
@@ -191,13 +191,18 @@ public class CvPdfService {
 
         @Transactional(readOnly = true)
         public String getDownloadUrl(Long cvId) {
+                return getDownloadUrl(cvId, false);
+        }
+
+        @Transactional(readOnly = true)
+        public String getDownloadUrl(Long cvId, boolean attachment) {
                 CvPdfFile pdf = repository
                                 .findByCvIdAndIsCurrentTrue(cvId)
                                 .orElseThrow(() -> new ResponseStatusException(
                                                 HttpStatus.NOT_FOUND,
                                                 "CV chưa có file PDF"));
 
-                return createDownloadUrl(pdf);
+                return createDownloadUrl(pdf, attachment);
         }
 
         @Transactional
@@ -277,16 +282,22 @@ public class CvPdfService {
                 return name.length() > 255 ? name.substring(0, 255) : name;
         }
 
-        private String createDownloadUrl(CvPdfFile pdf) {
+        private String createDownloadUrl(CvPdfFile pdf, boolean attachment) {
                 if (isLocalMode() || "local".equalsIgnoreCase(pdf.getBucketName())) {
                         return "/api/uploads/" + pdf.getObjectKey();
                 }
 
-                GetObjectRequest getRequest = GetObjectRequest.builder()
+                GetObjectRequest.Builder requestBuilder = GetObjectRequest.builder()
                                 .bucket(pdf.getBucketName())
                                 .key(pdf.getObjectKey())
-                                .responseContentType("application/pdf")
-                                .build();
+                                .responseContentType("application/pdf");
+
+                if (attachment) {
+                        String safeName = sanitizeFileName(pdf.getFileName());
+                        requestBuilder.responseContentDisposition("attachment; filename=\"" + safeName + "\"");
+                }
+
+                GetObjectRequest getRequest = requestBuilder.build();
 
                 GetObjectPresignRequest presignRequest = GetObjectPresignRequest.builder()
                                 .signatureDuration(Duration.ofMinutes(5))

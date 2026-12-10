@@ -4,6 +4,7 @@ import com.kiemjob.backend.entity.Account;
 import com.kiemjob.backend.entity.Application;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.repository.AccountRepository;
+import com.kiemjob.backend.service.CvService;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -71,7 +72,7 @@ public class ApplicationResponse {
 
         if (entity.getCv() != null) {
             response.setCvId(entity.getCv().getId());
-            response.setCvTitle(entity.getCv().getTitle());
+            response.setCvTitle(CvService.stripHiddenPrefix(entity.getCv().getTitle()));
             if (entity.getCv().getCandidate() != null) {
                 Candidate candidate = entity.getCv().getCandidate();
                 response.setCandidateId(candidate.getId());

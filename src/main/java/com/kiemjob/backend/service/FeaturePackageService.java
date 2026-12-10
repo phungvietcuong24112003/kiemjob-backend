@@ -5,6 +5,7 @@ import com.kiemjob.backend.dto.featurepackage.FeaturePackageRequest;
 import com.kiemjob.backend.dto.featurepackage.FeaturePackageResponse;
 import com.kiemjob.backend.entity.FeaturePackage;
 import com.kiemjob.backend.repository.FeaturePackageRepository;
+import com.kiemjob.backend.repository.FeaturedOrderRepository;
 
 import lombok.RequiredArgsConstructor;
 
@@ -21,6 +22,7 @@ import java.util.List;
 public class FeaturePackageService {
 
     private final FeaturePackageRepository featurePackageRepository;
+    private final FeaturedOrderRepository featuredOrderRepository;
 
     @Transactional(readOnly = true)
     public List<FeaturePackageResponse> getActivePackages() {
@@ -112,14 +114,13 @@ public class FeaturePackageService {
 
     public void deletePackage(Long id) {
         FeaturePackage featurePackage = findPackage(id);
-        try {
-            featurePackageRepository.delete(featurePackage);
-            featurePackageRepository.flush();
-        } catch (Exception ex) {
-            // Nếu có ràng buộc khóa ngoại với đơn hàng đã mua, chuyển sang hủy kích hoạt
+        if (featuredOrderRepository.existsByPlan_Id(id)) {
+            // Đã có đơn hàng tham chiếu khóa ngoại -> chuyển sang ngừng bán thay vì xóa cứng
             featurePackage.setIsActive(false);
             featurePackageRepository.save(featurePackage);
+            return;
         }
+        featurePackageRepository.delete(featurePackage);
     }
 
     private FeaturePackage findPackage(Long id) {

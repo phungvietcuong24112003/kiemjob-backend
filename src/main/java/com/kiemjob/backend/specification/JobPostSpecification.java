@@ -54,6 +54,12 @@ public class JobPostSpecification {
                 if (status != null && !status.isBlank()) {
                     predicates.add(cb.equal(cb.lower(root.get("status")), status.trim().toLowerCase()));
                 }
+                if (isAdmin && !isOwnerRecruiter) {
+                    predicates.add(cb.or(
+                            cb.isNull(root.get("moderationStatus")),
+                            cb.notEqual(cb.upper(root.get("moderationStatus")), "DRAFT")
+                    ));
+                }
             }
 
             // 2. Keyword: tìm theo title, company name, hoặc skill name

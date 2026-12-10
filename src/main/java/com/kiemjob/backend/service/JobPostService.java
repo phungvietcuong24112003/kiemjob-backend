@@ -76,6 +76,9 @@ public class JobPostService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.kiemjob.backend.service.search.SearchTaxonomyService searchTaxonomyService;
 
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
     private void reindexSearchDocSafely(Long jobPostId) {
         if (jobSearchIndexService != null && jobPostId != null) {
             jobSearchIndexService.reindexJobPost(jobPostId);
@@ -449,6 +452,33 @@ public class JobPostService {
         }
 
         try {
+            if (entityManager != null) {
+                entityManager.createNativeQuery(
+                                "DELETE FROM interviews WHERE application_id IN (SELECT id FROM applications WHERE jobpost_id = :jobId)")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("DELETE FROM applications WHERE jobpost_id = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("DELETE FROM saved_jobs WHERE jobid = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("DELETE FROM job_details WHERE jobid = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("DELETE FROM job_skills WHERE jobid = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("DELETE FROM job_moderations WHERE job_id = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+                entityManager.createNativeQuery("UPDATE featured_orders SET job_id = NULL WHERE job_id = :jobId")
+                        .setParameter("jobId", id)
+                        .executeUpdate();
+            }
+            if (jobPostSearchRepository != null) {
+                jobPostSearchRepository.deleteById(id);
+            }
             jobAddressRepository.deleteByJobPost_Id(id);
             postSpecializationRepository.deleteByJobPost_Id(id);
             jobPostRepository.delete(jobPost);

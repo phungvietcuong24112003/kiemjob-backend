@@ -12,6 +12,8 @@ public interface ApplicationRepository
 
     boolean existsByJobPost_IdAndCv_Id(Long jobPostId, Long cvId);
 
+    boolean existsByCv_Id(Long cvId);
+
     List<Application> findByCv_IdOrderByAppliedAtDesc(Long cvId);
 
     List<Application> findByCv_Candidate_IdOrderByAppliedAtDesc(Long candidateId);

@@ -3,6 +3,7 @@ package com.kiemjob.backend.repository;
 import com.kiemjob.backend.entity.FeaturedOrder;
 import org.springframework.data.jpa.repository.JpaRepository;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
@@ -23,5 +24,12 @@ public interface FeaturedOrderRepository
     Optional<FeaturedOrder> findByIdAndRecruiter_Id(
             Long id,
             Long recruiterId
+    );
+
+    boolean existsByPlan_Id(Long planId);
+
+    List<FeaturedOrder> findAllByStatusAndCreatedAtBefore(
+            String status,
+            LocalDateTime cutoff
     );
 }

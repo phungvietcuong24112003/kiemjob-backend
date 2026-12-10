@@ -8,14 +8,17 @@ import com.kiemjob.backend.entity.Company;
 import com.kiemjob.backend.repository.CompanyRepository;
 import com.kiemjob.backend.repository.JobPostRepository;
 import com.kiemjob.backend.security.CurrentUserService;
+import com.kiemjob.backend.service.search.JobSearchIndexService;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.criteria.Predicate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -35,6 +38,9 @@ public class CompanyService {
     private final JobPostRepository jobPostRepository;
     private final CurrentUserService currentUserService;
     private final EntityManager entityManager;
+
+    @Autowired(required = false)
+    private JobSearchIndexService jobSearchIndexService;
 
     public CompanyService(CompanyRepository companyRepository) {
         this(companyRepository, null, null, null);
@@ -203,71 +209,29 @@ public class CompanyService {
             );
         }
 
-        if (trimmedStatus != null && trimmedSearch != null
-                && trimmedTier != null) {
+        Specification<Company> spec = (root, query, cb) -> {
+            List<Predicate> predicates = new ArrayList<>();
+            if (trimmedStatus != null) {
+                predicates.add(cb.equal(cb.lower(root.get("status")), trimmedStatus));
+            } else {
+                predicates.add(cb.or(
+                    cb.isNull(root.get("status")),
+                    cb.notEqual(cb.lower(root.get("status")), Company.STATUS_DELETED)
+                ));
+            }
+            if (trimmedSearch != null) {
+                String pattern = "%" + trimmedSearch.toLowerCase(java.util.Locale.ROOT) + "%";
+                predicates.add(cb.like(cb.lower(root.get("name")), pattern));
+            }
+            if (trimmedTier != null) {
+                predicates.add(cb.equal(cb.lower(root.get("membershipTier")), trimmedTier));
+            }
+            return cb.and(predicates.toArray(new Predicate[0]));
+        };
 
-            return companyRepository
-                .findByStatusAndNameContainingIgnoreCaseAndMembershipTier(
-                    trimmedStatus,
-                    trimmedSearch,
-                    trimmedTier,
-                    pageable
-                )
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedStatus != null && trimmedTier != null) {
-
-            return companyRepository
-                .findByStatusAndMembershipTier(
-                    trimmedStatus,
-                    trimmedTier,
-                    pageable
-                )
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedSearch != null && trimmedTier != null) {
-
-            return companyRepository
-                .findByNameContainingIgnoreCaseAndMembershipTier(
-                    trimmedSearch,
-                    trimmedTier,
-                    pageable
-                )
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedTier != null) {
-
-            return companyRepository
-                .findByMembershipTier(trimmedTier, pageable)
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedStatus != null && trimmedSearch != null) {
-
-            return companyRepository
-                .findByStatusAndNameContainingIgnoreCase(
-                    trimmedStatus,
-                    trimmedSearch,
-                    pageable
-                )
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedStatus != null) {
-
-            return companyRepository.findByStatus(trimmedStatus, pageable)
-                .map(CompanyResponse::fromEntity);
-
-        } else if (trimmedSearch != null) {
-
-            return companyRepository.findByNameContainingIgnoreCase(
-                trimmedSearch,
-                pageable
-            ).map(CompanyResponse::fromEntity);
-
-        } else {
-
-            return companyRepository.findAll(pageable)
-                .map(CompanyResponse::fromEntity);
-        }
+        return companyRepository
+            .findAll(spec, pageable)
+            .map(CompanyResponse::fromEntity);
     }
 
     // Admin duyệt công ty
@@ -358,6 +322,10 @@ public class CompanyService {
         if (jobPostRepository != null) {
             jobPostRepository.closeActiveAndDraftJobsByCompanyId(id);
             jobPostRepository.clearFeaturedForCompanyJobs(id);
+        }
+
+        if (jobSearchIndexService != null) {
+            jobSearchIndexService.reindexByCompanyId(id);
         }
     }
 

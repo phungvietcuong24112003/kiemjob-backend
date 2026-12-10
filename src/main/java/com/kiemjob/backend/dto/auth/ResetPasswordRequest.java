@@ -15,7 +15,7 @@ public record ResetPasswordRequest(
         String otp,
 
         @NotBlank(message = "Mật khẩu mới không được để trống")
-        @Size(min = 6, message = "Mật khẩu mới phải có tối thiểu 6 ký tự")
+        @Size(min = 8, message = "Mật khẩu mới phải có tối thiểu 8 ký tự")
         String newPassword
 ) {
 }

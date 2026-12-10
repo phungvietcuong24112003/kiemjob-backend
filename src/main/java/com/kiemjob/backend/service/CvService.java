@@ -4,6 +4,7 @@ import com.kiemjob.backend.dto.cv.CvRequest;
 import com.kiemjob.backend.dto.cv.CvResponse;
 import com.kiemjob.backend.entity.Candidate;
 import com.kiemjob.backend.entity.Cv;
+import com.kiemjob.backend.repository.ApplicationRepository;
 import com.kiemjob.backend.repository.CandidateRepository;
 import com.kiemjob.backend.repository.CvPdfFileRepository;
 import com.kiemjob.backend.repository.CvRepository;
@@ -23,11 +24,26 @@ import java.util.List;
 public class CvService {
 
     public static final int MAX_CVS_PER_CANDIDATE = 3;
+    public static final String HIDDEN_TITLE_PREFIX = "__DELETED__::";
 
     private final CvRepository cvRepository;
     private final CandidateRepository candidateRepository;
     private final CvPdfFileRepository cvPdfFileRepository;
+    private final ApplicationRepository applicationRepository;
     private final RuleBasedCvAnalysisService ruleBasedCvAnalysisService;
+
+    public static boolean isHiddenDeleted(Cv cv) {
+        return cv != null && cv.getTitle() != null && cv.getTitle().startsWith(HIDDEN_TITLE_PREFIX);
+    }
+
+    public static String stripHiddenPrefix(String title) {
+        if (title == null) {
+            return null;
+        }
+        return title.startsWith(HIDDEN_TITLE_PREFIX)
+                ? title.substring(HIDDEN_TITLE_PREFIX.length())
+                : title;
+    }
 
     @Transactional(readOnly = true)
     public List<CvResponse> getMyCvs(Long candidateId) {
@@ -35,6 +51,7 @@ public class CvService {
 
         return cvRepository.findByCandidate_IdOrderByIdDesc(candidateId)
                 .stream()
+                .filter(cv -> !isHiddenDeleted(cv))
                 .map(this::toCvResponse)
                 .toList();
     }
@@ -48,7 +65,10 @@ public class CvService {
     public CvResponse create(Long candidateId, CvRequest request) {
         Candidate candidate = ensureCandidateExists(candidateId);
 
-        long currentCount = cvRepository.countByCandidate_Id(candidateId);
+        long currentCount = cvRepository.findByCandidate_IdOrderByIdDesc(candidateId)
+                .stream()
+                .filter(cv -> !isHiddenDeleted(cv))
+                .count();
         if (currentCount >= MAX_CVS_PER_CANDIDATE) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
@@ -116,6 +136,22 @@ public class CvService {
     @Transactional
     public void delete(Long candidateId, Long cvId) {
         Cv cv = findCv(candidateId, cvId);
+        if (applicationRepository.existsByCv_Id(cvId)) {
+            // CV đã được dùng để ứng tuyển: ẩn khỏi danh sách ứng viên (không sửa schema DB)
+            // để nhà tuyển dụng vẫn đọc được CV/PDF trong đơn ứng tuyển.
+            cv.setIsPublic(false);
+            String baseTitle = stripHiddenPrefix(cv.getTitle());
+            if (baseTitle == null || baseTitle.isBlank()) {
+                baseTitle = "CV";
+            }
+            int maxBaseLen = 255 - HIDDEN_TITLE_PREFIX.length();
+            if (baseTitle.length() > maxBaseLen) {
+                baseTitle = baseTitle.substring(0, maxBaseLen);
+            }
+            cv.setTitle(HIDDEN_TITLE_PREFIX + baseTitle);
+            cvRepository.save(cv);
+            return;
+        }
         cvRepository.delete(cv);
     }
 
@@ -125,11 +161,18 @@ public class CvService {
     }
 
     private Cv findCv(Long candidateId, Long cvId) {
-        return cvRepository.findByIdAndCandidate_Id(cvId, candidateId)
+        Cv cv = cvRepository.findByIdAndCandidate_Id(cvId, candidateId)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND,
                         "Không tìm thấy CV của ứng viên này"
                 ));
+        if (isHiddenDeleted(cv)) {
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Không tìm thấy CV của ứng viên này"
+            );
+        }
+        return cv;
     }
 
     private Candidate ensureCandidateExists(Long candidateId) {
