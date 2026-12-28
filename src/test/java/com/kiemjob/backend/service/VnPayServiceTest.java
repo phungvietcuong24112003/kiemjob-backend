@@ -216,7 +216,7 @@ public class VnPayServiceTest {
         config.setTmnCode("09OJ9J27");
         config.setHashSecret("NQA0XKHWWDP6OFJHN6H0TT4C8BGMEZNW");
         config.setPaymentUrl("https://sandbox.vnpayment.vn/paymentv2/vpcpay.html");
-        config.setReturnUrl("https://d306ofuy9vurr5.cloudfront.net/api/payments/vnpay/return");
+        config.setReturnUrl("https://d2u9x76prnbhpn.cloudfront.net/api/payments/vnpay/return");
         return config;
     }
 

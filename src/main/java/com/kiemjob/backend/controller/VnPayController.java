@@ -92,7 +92,8 @@ public class VnPayController {
 
         Long orderId = vnPayService.parseOrderIdFromTxnRef(txnRef);
 
-        StringBuilder sb = new StringBuilder(frontendUrl).append("/payment/result")
+        String baseFrontendUrl = frontendUrl != null ? frontendUrl.trim().replaceAll("/+$", "") : "";
+        StringBuilder sb = new StringBuilder(baseFrontendUrl).append("/payment/result")
                 .append("?vnp_ResponseCode=").append(responseCode != null ? responseCode : "99")
                 .append("&vnp_TxnRef=").append(orderId != null ? orderId : (txnRef != null ? txnRef : ""))
                 .append("&vnp_TransactionNo=").append(transactionNo != null ? transactionNo : "")
