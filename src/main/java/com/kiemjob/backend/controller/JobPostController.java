@@ -1,7 +1,9 @@
 package com.kiemjob.backend.controller;
 
+import com.kiemjob.backend.dto.application.ApplicationAiScoreResponse;
 import com.kiemjob.backend.dto.job.JobPostRequest;
 import com.kiemjob.backend.dto.job.JobPostResponse;
+import com.kiemjob.backend.service.CvJobMatchService;
 import com.kiemjob.backend.service.JobPostService;
 
 import jakarta.validation.Valid;
@@ -19,10 +21,12 @@ import java.util.List;
 public class JobPostController {
 
     private final JobPostService jobPostService;
+    private final CvJobMatchService cvJobMatchService;
 
-    public JobPostController(JobPostService jobPostService) {
+    public JobPostController(JobPostService jobPostService, CvJobMatchService cvJobMatchService) {
         super();
         this.jobPostService = jobPostService;
+        this.cvJobMatchService = cvJobMatchService;
     }
 
     // Duyệt / Đổi trạng thái tin tuyển dụng - Chỉ Admin hoặc Recruiter sở hữu bài
@@ -158,6 +162,31 @@ public class JobPostController {
     ) {
         return ResponseEntity.ok(
                 jobPostService.updateJobPostAddresses(id, requests)
+        );
+    }
+
+    // Ứng viên kiểm tra độ tương thích AI giữa CV của mình và tin tuyển dụng
+    @PostMapping("/{id}/ai-match")
+    @PreAuthorize("hasAnyRole('CANDIDATE', 'ADMIN')")
+    public ResponseEntity<ApplicationAiScoreResponse> matchCvForCandidate(
+            @PathVariable Long id,
+            @RequestParam Long cvId,
+            @RequestParam(defaultValue = "false") boolean forceRefresh
+    ) {
+        return ResponseEntity.ok(
+                cvJobMatchService.matchCvForCandidate(id, cvId, forceRefresh)
+        );
+    }
+
+    // Ứng viên lấy kết quả phân tích AI CV-Job đã lưu trước đó
+    @GetMapping("/{id}/ai-match")
+    @PreAuthorize("hasAnyRole('CANDIDATE', 'ADMIN')")
+    public ResponseEntity<ApplicationAiScoreResponse> getSavedMatchForCandidate(
+            @PathVariable Long id,
+            @RequestParam Long cvId
+    ) {
+        return ResponseEntity.ok(
+                cvJobMatchService.getSavedMatchForCandidate(id, cvId)
         );
     }
 }

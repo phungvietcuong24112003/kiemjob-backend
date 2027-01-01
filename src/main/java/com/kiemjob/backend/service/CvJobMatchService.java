@@ -35,6 +35,8 @@ public class CvJobMatchService {
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private final ApplicationRepository applicationRepository;
+    private final CvRepository cvRepository;
+    private final JobPostRepository jobPostRepository;
     private final CvJobMatchRepository cvJobMatchRepository;
     private final CvAnalysisRepository cvAnalysisRepository;
     private final JobDetailRepository jobDetailRepository;
@@ -67,6 +69,54 @@ public class CvJobMatchService {
         // 1. Kiểm tra phân quyền Recruiter / Admin
         currentUserService.assertCanManageJobPost(jobPost);
         cvOwnershipService.checkCvReadAccess(cv.getId(), null);
+
+        return executeMatch(cv, jobPost, application, applicationId, forceRefresh);
+    }
+
+    /**
+     * Ứng viên tự kiểm tra độ tương thích giữa CV của mình và một tin tuyển dụng công khai
+     * (không yêu cầu đã nộp đơn; tái sử dụng cache bền vững theo (cv_id, job_post_id)).
+     */
+    public ApplicationAiScoreResponse matchCvForCandidate(Long jobPostId, Long cvId, boolean forceRefresh) {
+        JobPost jobPost = jobPostRepository.findById(jobPostId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Không tìm thấy tin tuyển dụng #" + jobPostId));
+
+        String rawStatus = jobPost.getStatus() != null ? jobPost.getStatus().toLowerCase(Locale.ROOT) : "";
+        if (!List.of("open", "active", "approved").contains(rawStatus)) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Tin tuyển dụng này hiện không ở trạng thái mở tuyển.");
+        }
+
+        cvOwnershipService.checkCvReadAccess(cvId, null);
+        Cv cv = cvRepository.findById(cvId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Không tìm thấy CV #" + cvId));
+
+        return executeMatch(cv, jobPost, null, null, forceRefresh);
+    }
+
+    /**
+     * Ứng viên xem lại kết quả phân tích CV-Job đã lưu trước đó (nếu có).
+     */
+    public ApplicationAiScoreResponse getSavedMatchForCandidate(Long jobPostId, Long cvId) {
+        cvOwnershipService.checkCvReadAccess(cvId, null);
+
+        CvJobMatch match = cvJobMatchRepository.findByCv_IdAndJobPost_Id(cvId, jobPostId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "CV này chưa được phân tích với tin tuyển dụng #" + jobPostId));
+
+        Long appId = match.getApplication() != null ? match.getApplication().getId() : null;
+        return mapStoredMatchToResponse(match, appId, true);
+    }
+
+    private ApplicationAiScoreResponse executeMatch(
+            Cv cv,
+            JobPost jobPost,
+            Application application,
+            Long applicationId,
+            boolean forceRefresh
+    ) {
 
         // 2. Lấy dữ liệu CV (trích xuất ngoài transaction, che PII)
         String cvText;
@@ -313,7 +363,9 @@ public class CvJobMatchService {
             CvJobMatch entity = existing != null && existing.getId() != null
                     ? cvJobMatchRepository.findById(existing.getId()).orElse(existing)
                     : CvJobMatch.builder().cv(cv).jobPost(jobPost).build();
-            entity.setApplication(application);
+            if (application != null) {
+                entity.setApplication(application);
+            }
             entity.setCvHash(cvHash);
             entity.setJobHash(jobHash);
             entity.setAlgorithmVersion(CURRENT_ALGORITHM_VERSION);
